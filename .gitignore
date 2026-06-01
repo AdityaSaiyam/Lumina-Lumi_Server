@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# Virtual Environments
+venv/
+.venv/
+env/
+
+# Environment Variables
+.env
+.env.local
+
+# Models
+models/
+*.pt
+*.pth
+*.bin
+*.onnx
+*.gguf
+*.ckpt
+*.safetensors
+
+# Logs
+logs/
+*.log
+
+# Cache
+.cache/
+.pytest_cache/
+
+# VS Code
+.vscode/
+
+# OS Files
+.DS_Store
+Thumbs.db
+
+# Temporary Files
+tmp/
+temp/
+
+# Jupyter / Kaggle
+.ipynb_checkpoints/
+
+# Build Files
+build/
+dist/
+*.egg-info/
