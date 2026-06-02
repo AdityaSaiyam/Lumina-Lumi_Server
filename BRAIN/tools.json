@@ -1,0 +1,122 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "get_system_stats",
+      "description": "Retrieves current server hardware metrics such as CPU usage, RAM usage, disk usage, and optional temperature readings.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "detailed": {
+            "type": "boolean",
+            "description": "If true, include more granular metrics when the runtime exposes them."
+          },
+          "unit": {
+            "type": "string",
+            "enum": ["celsius", "fahrenheit"],
+            "description": "Temperature unit for thermal readings."
+          }
+        },
+        "required": ["detailed"]
+      }
+    },
+    "x_lumi": {
+      "route": "server",
+      "enabled": true,
+      "keywords": ["hardware", "cpu", "ram", "memory", "disk", "temperature", "gpu", "stats"],
+      "timeout_ms": 3000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_current_time",
+      "description": "Returns the current server date and time.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "timezone": {
+            "type": "string",
+            "description": "Optional IANA timezone name such as Asia/Kolkata or UTC."
+          }
+        },
+        "required": []
+      }
+    },
+    "x_lumi": {
+      "route": "server",
+      "enabled": true,
+      "keywords": ["time", "date", "clock", "today", "now"],
+      "timeout_ms": 1000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "calculate",
+      "description": "Safely evaluates a basic arithmetic expression on the server.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "expression": {
+            "type": "string",
+            "description": "Arithmetic expression using numbers and operators like +, -, *, /, %, and parentheses."
+          }
+        },
+        "required": ["expression"]
+      }
+    },
+    "x_lumi": {
+      "route": "server",
+      "enabled": true,
+      "keywords": ["math", "calculate", "compute", "solve", "arithmetic", "result"],
+      "timeout_ms": 1000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "open_app",
+      "description": "Requests the connected client device to open an application.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Application name to open on the client device."
+          }
+        },
+        "required": ["name"]
+      }
+    },
+    "x_lumi": {
+      "route": "client",
+      "enabled": true,
+      "keywords": ["open", "launch", "start", "application", "client", "device"],
+      "timeout_ms": 8000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "take_screenshot",
+      "description": "Requests the connected client device to capture a screenshot.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Optional screenshot label or filename hint."
+          }
+        },
+        "required": []
+      }
+    },
+    "x_lumi": {
+      "route": "client",
+      "enabled": true,
+      "keywords": ["screenshot", "capture", "screen", "snap", "client", "device"],
+      "timeout_ms": 8000
+    }
+  }
+]

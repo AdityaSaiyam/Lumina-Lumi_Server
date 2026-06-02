@@ -27,6 +27,8 @@ from BRAIN.brain import (
     split_intents,
     stream_llm_response,
 )
+from BRAIN.TOOLS_ENGINE import TOOLS_ENGINE_KEY, ToolsEngine, load_tools_engine
+from BRAIN.tools_router import ToolRouter, tool_result_content
 from STT.stt import STT_MODEL_KEY, load_stt_model, pcm_to_float, transcribe_sync
 from TTS.tts import (
     DEFAULT_SPEED,
@@ -47,6 +49,7 @@ log = logging.getLogger("pipeline")
 HOST = "0.0.0.0"
 PORT = 8000
 PARTIAL_EVERY = 8_000
+MAX_TOOL_ROUNDS = 3
 
 LEADING_WAKE_WORD_PATTERN = re.compile(
     r"^\s*(?:hey\s+lumi|lumi)\b[\s,.:;!?-]*",
@@ -119,6 +122,12 @@ def strip_leading_wake_word(text: str) -> str:
     return LEADING_WAKE_WORD_PATTERN.sub("", text or "", count=1).strip()
 
 
+def get_field(value: Any, name: str, default: Any = None) -> Any:
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
 class PipelineSession:
     """
     One instance per connected client.
@@ -132,6 +141,7 @@ class PipelineSession:
         self._send_lock = asyncio.Lock()
         self._chat_history: list[dict[str, str]] = []
         self._background_tasks: set[asyncio.Task] = set()
+        self._tools_router = ToolRouter(self._send_json)
 
         self._audio_buf = bytearray()
         self._sentence_buf = bytearray()
@@ -148,6 +158,9 @@ class PipelineSession:
         self._client_turn_id: Any = None
         self._activation_mode: str | None = None
         self._warned_audio_without_turn = False
+
+    def on_tool_result(self, payload: dict[str, Any]) -> bool:
+        return self._tools_router.accept_client_tool_result(payload)
 
     def update_chat_history(self, chat_history):
         cleaned = []
@@ -552,35 +565,166 @@ class PipelineSession:
                 "sentence_id": sentence_id,
                 "transcript": transcript,
             })
-            stream = stream_llm_response(models, messages)
 
             emitted_any_token = False
             emitted_text: list[str] = []
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content if chunk.choices else None
-                if not delta:
-                    continue
-                if not emitted_any_token:
-                    emitted_any_token = True
+            active_tool_names: set[str] = set()
+            tools_engine = models.get(TOOLS_ENGINE_KEY)
+            if isinstance(tools_engine, ToolsEngine):
+                initial_tools = await asyncio.to_thread(tools_engine.llm_tools, transcript, active_tool_names)
+                active_tool_names.update(
+                    tool["function"]["name"]
+                    for tool in initial_tools
+                    if tool["function"]["name"] != "search_tools"
+                )
+                await self._send_json({
+                    "type": "tools_prefetched",
+                    "turn_id": turn_seq,
+                    "client_turn_id": client_turn_id,
+                    "sentence_id": sentence_id,
+                    "tools": sorted(active_tool_names),
+                })
+
+            for round_idx in range(MAX_TOOL_ROUNDS + 1):
+                tools = (
+                    tools_engine.llm_tools(transcript, active_tool_names)
+                    if isinstance(tools_engine, ToolsEngine)
+                    else None
+                )
+                stream = stream_llm_response(models, messages, tools=tools)
+                round_text: list[str] = []
+                tool_buffers: dict[int, dict[str, Any]] = {}
+                finish_reason = None
+
+                for chunk in stream:
+                    choices = get_field(chunk, "choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    finish_reason = get_field(choice, "finish_reason")
+                    delta_obj = get_field(choice, "delta")
+                    delta = get_field(delta_obj, "content") if delta_obj is not None else None
+                    if delta:
+                        if not emitted_any_token:
+                            emitted_any_token = True
+                            await self._send_json({
+                                "type": "llm_first_token",
+                                "turn_id": turn_seq,
+                                "client_turn_id": client_turn_id,
+                                "sentence_id": sentence_id,
+                            })
+                        round_text.append(delta)
+                        emitted_text.append(delta)
+                        await self._send_json({
+                            "type": "llm_token",
+                            "turn_id": turn_seq,
+                            "client_turn_id": client_turn_id,
+                            "token": delta,
+                            "sentence_id": sentence_id,
+                        })
+
+                        for seg_text, _is_complete in splitter.append(delta, final=False):
+                            segment_id, tts_started = await self._dispatch_tts_segment(
+                                turn_seq, client_turn_id, sentence_id, segment_id, False, seg_text, tts_started, tts_futures
+                            )
+
+                    for tool_delta in get_field(delta_obj, "tool_calls", []) or []:
+                        index = int(get_field(tool_delta, "index", 0) or 0)
+                        slot = tool_buffers.setdefault(
+                            index,
+                            {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if get_field(tool_delta, "id"):
+                            slot["id"] = get_field(tool_delta, "id")
+                        if get_field(tool_delta, "type"):
+                            slot["type"] = get_field(tool_delta, "type")
+                        function = get_field(tool_delta, "function")
+                        if function is not None:
+                            if get_field(function, "name"):
+                                slot["function"]["name"] += get_field(function, "name")
+                            if get_field(function, "arguments"):
+                                slot["function"]["arguments"] += get_field(function, "arguments")
+
+                if not tool_buffers:
+                    break
+
+                if round_idx >= MAX_TOOL_ROUNDS:
                     await self._send_json({
-                        "type": "llm_first_token",
+                        "type": "tool_loop_stopped",
                         "turn_id": turn_seq,
                         "client_turn_id": client_turn_id,
                         "sentence_id": sentence_id,
+                        "reason": "max_tool_rounds",
                     })
-                emitted_text.append(delta)
-                await self._send_json({
-                    "type": "llm_token",
-                    "turn_id": turn_seq,
-                    "client_turn_id": client_turn_id,
-                    "token": delta,
-                    "sentence_id": sentence_id,
+                    break
+
+                tool_calls = []
+                for idx in sorted(tool_buffers):
+                    call = tool_buffers[idx]
+                    if not call.get("id"):
+                        call["id"] = f"call_{uuid4().hex}"
+                    tool_calls.append(call)
+
+                messages.append({
+                    "role": "assistant",
+                    "content": "".join(round_text).strip() or None,
+                    "tool_calls": tool_calls,
                 })
 
-                for seg_text, _is_complete in splitter.append(delta, final=False):
-                    segment_id, tts_started = await self._dispatch_tts_segment(
-                        turn_seq, client_turn_id, sentence_id, segment_id, False, seg_text, tts_started, tts_futures
-                    )
+                for tool_call in tool_calls:
+                    function = tool_call.get("function") or {}
+                    tool_name = str(function.get("name") or "").strip()
+                    raw_args = str(function.get("arguments") or "{}")
+                    try:
+                        args = json.loads(raw_args) if raw_args else {}
+                        if not isinstance(args, dict):
+                            raise ValueError("Tool arguments must be a JSON object")
+                    except Exception as exc:
+                        result = {"ok": False, "tool": tool_name, "error": f"Invalid tool arguments: {exc}"}
+                    else:
+                        await self._send_json({
+                            "type": "tool_call_started",
+                            "turn_id": turn_seq,
+                            "client_turn_id": client_turn_id,
+                            "sentence_id": sentence_id,
+                            "tool_call_id": tool_call["id"],
+                            "tool": tool_name,
+                            "args": args,
+                        })
+                        if isinstance(tools_engine, ToolsEngine) and tool_name == "search_tools":
+                            result = tools_engine.search_tools(str(args.get("query") or transcript))
+                            active_tool_names.update(tools_engine.discovered_names_from_result(result))
+                        elif isinstance(tools_engine, ToolsEngine):
+                            result = await self._tools_router.route_tool(
+                                tool_name=tool_name,
+                                args=args,
+                                metadata=tools_engine.tool_metadata(tool_name),
+                                turn_id=turn_seq,
+                                client_turn_id=client_turn_id,
+                                sentence_id=sentence_id,
+                                tool_call_id=tool_call["id"],
+                            )
+                        else:
+                            result = {"ok": False, "tool": tool_name, "error": "Tools engine is not loaded"}
+
+                    await self._send_json({
+                        "type": "tool_call_finished",
+                        "turn_id": turn_seq,
+                        "client_turn_id": client_turn_id,
+                        "sentence_id": sentence_id,
+                        "tool_call_id": tool_call["id"],
+                        "tool": tool_name,
+                        "result": result,
+                    })
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call["id"],
+                        "name": tool_name,
+                        "content": tool_result_content(result),
+                    })
+
+                if finish_reason != "tool_calls":
+                    log.debug("Continuing after streamed tool buffers finish_reason=%s", finish_reason)
 
             flushed_segments = splitter.append("", final=True)
             for flush_index, (seg_text, _is_complete) in enumerate(flushed_segments):
@@ -803,6 +947,7 @@ class PipelineSession:
         if self._stab_queue:
             self._stab_queue.cancel_all()
             self._stab_queue = None
+        self._tools_router.cancel_pending()
         for task in list(self._background_tasks):
             task.cancel()
         if self._background_tasks:
@@ -899,6 +1044,9 @@ async def lifespan(_: FastAPI):
         load_groq_client(models)
         log.info("Groq client ready ✓")
 
+        load_tools_engine(models)
+        log.info("Tools engine ready ✓")
+
         load_rte_model(models)
 
         try:
@@ -916,6 +1064,8 @@ async def lifespan(_: FastAPI):
             print("  -> receive {type:'turn_started'} / {type:'speech_end_received'} / {type:'turn_ignored'}")
             print("  -> receive {type:'stt_partial'} / {type:'stt_final'} / {type:'stt_error'}")
             print("  -> receive {type:'llm_started'} / {type:'llm_token'} / {type:'llm_finished'}")
+            print("  -> receive {type:'tools_prefetched'} / {type:'tool_call_started'} / {type:'tool_call_finished'}")
+            print("  -> receive {type:'client_tool_request'} then send {type:'TOOL_RES'} when client tools are supported")
             print("  -> receive {type:'tts_started'} / {type:'tts_segment_start'} / {type:'tts_segment_end'} / {type:'tts_finished'} / {type:'tts_error'}")
             print("  -> receive {type:'rte_tick'} / {type:'tool_call'} / {type:'rte_error'}")
             print("  -> receive {type:'error'} with sanitized code/message/request_id")
@@ -995,6 +1145,14 @@ async def ws_endpoint(websocket: WebSocket):
                         await session.on_start_of_turn(ctrl)
                     elif ctrl.get("type") == "end_of_turn":
                         await session.on_end_of_turn(ctrl)
+                    elif ctrl.get("type") == "TOOL_RES":
+                        accepted = session.on_tool_result(ctrl)
+                        await session._send_json({
+                            "type": "tool_result_received",
+                            "request_id": request_id,
+                            "tool_call_id": ctrl.get("tool_call_id"),
+                            "accepted": accepted,
+                        })
                     else:
                         await session._send_error(
                             code="BAD_REQUEST",

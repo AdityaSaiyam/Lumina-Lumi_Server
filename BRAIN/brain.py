@@ -102,16 +102,25 @@ def build_chat_messages(chat_history: list[dict[str, str]], transcript: str) -> 
     return [{"role": "system", "content": SYSTEM_PROMPT}, *chat_history, {"role": "user", "content": transcript}]
 
 
-def stream_llm_response(models: dict[str, Any], messages: list[dict[str, str]]):
+def stream_llm_response(
+    models: dict[str, Any],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+):
     client = models.get(GROQ_CLIENT_KEY)
     if client is None:
         raise RuntimeError("Groq client is not loaded")
-    return client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=messages,
-        stream=True,
-        max_tokens=1024,
-    )
+    kwargs: dict[str, Any] = {
+        "model": GROQ_MODEL,
+        "messages": messages,
+        "stream": True,
+        "max_tokens": 1024,
+    }
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
+        kwargs["parallel_tool_calls"] = True
+    return client.chat.completions.create(**kwargs)
 
 
 def _shared_predicate_expand(text: str) -> list[str] | None:
