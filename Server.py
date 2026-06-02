@@ -4,9 +4,11 @@ import asyncio
 import json
 import logging
 import re
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -56,6 +58,46 @@ models: dict[str, Any] = {}
 STT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt")
 TTS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
 
+PUBLIC_ERROR_MESSAGES = {
+    "BAD_REQUEST": "The request was not valid.",
+    "TURN_NOT_ACTIVE": "No active turn is currently open.",
+    "AUDIO_TOO_SHORT": "Audio was too short to transcribe.",
+    "EMPTY_TRANSCRIPT": "I could not detect speech in that audio.",
+    "WAKE_NOT_CONFIRMED": "Speech was ignored because no wake activation was received.",
+    "WAKE_ONLY": "Wake word detected, but no request followed it.",
+    "STT_UNAVAILABLE": "Speech recognition is not available right now.",
+    "STT_FAILED": "Speech recognition failed. Please try again.",
+    "LLM_FAILED": "Assistant response generation failed. Please try again.",
+    "TTS_FAILED": "Voice synthesis failed. Please try again.",
+    "RTE_FAILED": "Realtime intent detection failed.",
+    "INTERNAL_ERROR": "Something went wrong. Please try again.",
+}
+
+
+def public_error_message(code: str) -> str:
+    return PUBLIC_ERROR_MESSAGES.get(code, PUBLIC_ERROR_MESSAGES["INTERNAL_ERROR"])
+
+
+def error_frame(
+    *,
+    code: str,
+    message: str | None = None,
+    request_id: str | None = None,
+    event_type: str = "error",
+    retryable: bool = True,
+    **context: Any,
+) -> dict[str, Any]:
+    frame = {
+        "type": event_type,
+        "code": code,
+        "message": message or public_error_message(code),
+        "retryable": retryable,
+    }
+    if request_id:
+        frame["request_id"] = request_id
+    frame.update({k: v for k, v in context.items() if v is not None})
+    return frame
+
 
 def normalize_input_mode(payload: dict[str, Any] | None) -> str:
     if not isinstance(payload, dict):
@@ -86,8 +128,10 @@ class PipelineSession:
     def __init__(self, ws: WebSocket, loop: asyncio.AbstractEventLoop):
         self.ws = ws
         self.loop = loop
+        self.session_id = uuid4().hex[:12]
         self._send_lock = asyncio.Lock()
         self._chat_history: list[dict[str, str]] = []
+        self._background_tasks: set[asyncio.Task] = set()
 
         self._audio_buf = bytearray()
         self._sentence_buf = bytearray()
@@ -103,6 +147,7 @@ class PipelineSession:
         self._turn_input_mode = "auto"
         self._client_turn_id: Any = None
         self._activation_mode: str | None = None
+        self._warned_audio_without_turn = False
 
     def update_chat_history(self, chat_history):
         cleaned = []
@@ -125,11 +170,14 @@ class PipelineSession:
         self._audio_buf.clear()
         self._sentence_buf.clear()
         self._partial_counter = 0
+        if self._partial_task and not self._partial_task.done():
+            self._partial_task.cancel()
         self._partial_task = None
 
     def _begin_turn(self, input_mode: str, client_turn_id: Any = None):
         self._turn_seq += 1
         self._turn_started = True
+        self._warned_audio_without_turn = False
         self._turn_input_mode = input_mode
         self._client_turn_id = client_turn_id
         self._activation_mode = input_mode if input_mode in {"push_button", "wake_word"} else None
@@ -189,6 +237,77 @@ class PipelineSession:
     def _send_bytes_ts(self, data: bytes):
         asyncio.run_coroutine_threadsafe(self._send_bytes(data), self.loop)
 
+    async def _send_error(
+        self,
+        *,
+        code: str,
+        request_id: str | None = None,
+        event_type: str = "error",
+        retryable: bool = True,
+        exc: BaseException | None = None,
+        log_message: str | None = None,
+        **context: Any,
+    ) -> None:
+        public = error_frame(
+            code=code,
+            request_id=request_id,
+            event_type=event_type,
+            retryable=retryable,
+            session_id=self.session_id,
+            **context,
+        )
+        log_context = " ".join(f"{k}={v}" for k, v in public.items() if k not in {"message", "type"})
+        if exc is not None:
+            log.error(
+                "%s %s",
+                log_message or public["message"],
+                log_context,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+        else:
+            log.warning("%s %s", log_message or public["message"], log_context)
+        await self._send_json(public)
+
+    def _send_error_ts(
+        self,
+        *,
+        code: str,
+        request_id: str | None = None,
+        event_type: str = "error",
+        retryable: bool = True,
+        exc: BaseException | None = None,
+        log_message: str | None = None,
+        **context: Any,
+    ) -> None:
+        asyncio.run_coroutine_threadsafe(
+            self._send_error(
+                code=code,
+                request_id=request_id,
+                event_type=event_type,
+                retryable=retryable,
+                exc=exc,
+                log_message=log_message,
+                **context,
+            ),
+            self.loop,
+        )
+
+    def _track_background_task(self, task: asyncio.Task) -> None:
+        self._background_tasks.add(task)
+
+        def _done(done: asyncio.Task) -> None:
+            self._background_tasks.discard(done)
+            with contextlib.suppress(asyncio.CancelledError):
+                exc = done.exception()
+                if exc is not None:
+                    log.error(
+                        "Background task failed session=%s",
+                        self.session_id,
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+
+        task.add_done_callback(_done)
+
     async def _on_rte_execute(self, tool_call: dict, window_ms: int, lat: float):
         await self._send_json({
             "type": "tool_call",
@@ -220,41 +339,59 @@ class PipelineSession:
         def _run():
             import time
 
-            t0 = time.perf_counter()
-            segments = split_intents(text)
-            results = run_parallel_rte(rte_model, segments)
-            for r in results:
-                sq.upsert(r)
-            wall_ms = (time.perf_counter() - t0) * 1000
-            self._send_json_ts({
-                "type": "rte_tick",
-                "text": text,
-                "wall_ms": round(wall_ms, 3),
-                "segments": [
-                    {
-                        "idx": r["segment_idx"],
-                        "text": r["segment"],
-                        "label": r["label"],
-                        "conf": round(r["conf"], 4),
-                        "mode": r["mode"],
-                        "lat_ms": round(r["lat"], 4),
-                        "top3": r["top3"],
-                        "tool_call": r["tool_call"],
-                        "queue_state": sq.slot_state(r["segment_idx"]),
-                        "window_ms": sq.slot_window(r["segment_idx"]),
-                        "time_remaining_ms": round(sq.time_remaining(r["segment_idx"]), 3)
-                        if sq.time_remaining(r["segment_idx"]) is not None
-                        else None,
-                        "streak": sq.trackers[r["segment_idx"]].streak
-                        if r["segment_idx"] in sq.trackers
-                        else 0,
-                    }
-                    for r in results
-                ],
-                "queue_log": sq.log[-6:],
-            })
+            try:
+                t0 = time.perf_counter()
+                segments = split_intents(text)
+                results = run_parallel_rte(rte_model, segments)
+                for r in results:
+                    sq.upsert(r)
+                wall_ms = (time.perf_counter() - t0) * 1000
+                self._send_json_ts({
+                    "type": "rte_tick",
+                    "text": text,
+                    "wall_ms": round(wall_ms, 3),
+                    "segments": [
+                        {
+                            "idx": r["segment_idx"],
+                            "text": r["segment"],
+                            "label": r["label"],
+                            "conf": round(r["conf"], 4),
+                            "mode": r["mode"],
+                            "lat_ms": round(r["lat"], 4),
+                            "top3": r["top3"],
+                            "tool_call": r["tool_call"],
+                            "queue_state": sq.slot_state(r["segment_idx"]),
+                            "window_ms": sq.slot_window(r["segment_idx"]),
+                            "time_remaining_ms": round(sq.time_remaining(r["segment_idx"]), 3)
+                            if sq.time_remaining(r["segment_idx"]) is not None
+                            else None,
+                            "streak": sq.trackers[r["segment_idx"]].streak
+                            if r["segment_idx"] in sq.trackers
+                            else 0,
+                        }
+                        for r in results
+                    ],
+                    "queue_log": sq.log[-6:],
+                })
+            except Exception as e:
+                self._send_error_ts(
+                    code="RTE_FAILED",
+                    event_type="rte_error",
+                    retryable=False,
+                    exc=e,
+                    log_message="RTE dispatch failed",
+                )
 
-        RTE_EXECUTOR.submit(_run)
+        try:
+            RTE_EXECUTOR.submit(_run)
+        except RuntimeError as e:
+            self._send_error_ts(
+                code="RTE_FAILED",
+                event_type="rte_error",
+                retryable=True,
+                exc=e,
+                log_message="RTE executor rejected work",
+            )
 
     async def _run_partial_stt(self, turn_seq: int, client_turn_id: Any, input_mode: str, raw: bytes):
         if len(raw) < 4000:
@@ -307,10 +444,21 @@ class PipelineSession:
         async def _runner():
             try:
                 await self._run_partial_stt(turn_seq, client_turn_id, input_mode, raw)
+            except Exception as e:
+                await self._send_error(
+                    code="STT_FAILED",
+                    event_type="stt_error",
+                    turn_id=turn_seq,
+                    client_turn_id=client_turn_id,
+                    input_mode=input_mode,
+                    exc=e,
+                    log_message="Partial STT failed",
+                )
             finally:
                 self._partial_task = None
 
         self._partial_task = asyncio.create_task(_runner())
+        self._track_background_task(self._partial_task)
 
     def _synthesise_and_send(
         self,
@@ -376,15 +524,17 @@ class PipelineSession:
                 ],
             })
         except Exception as e:
-            log.exception("TTS error sentence=%d seg=%d: %s", sentence_id, segment_id, e)
-            self._send_json_ts({
-                "type": "tts_error",
-                "turn_id": turn_seq,
-                "client_turn_id": client_turn_id,
-                "sentence_id": sentence_id,
-                "segment_id": segment_id,
-                "message": str(e),
-            })
+            self._send_bytes_ts(make_tts_binary_frame(sentence_id, segment_id, is_last_segment, b""))
+            self._send_error_ts(
+                code="TTS_FAILED",
+                event_type="tts_error",
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                segment_id=segment_id,
+                exc=e,
+                log_message="TTS synthesis failed",
+            )
 
     async def _run_llm_tts(self, transcript: str, turn_seq: int, client_turn_id: Any, sentence_id: int):
         splitter = StreamingTextSplitter(min_words=2, max_words=20)
@@ -465,14 +615,14 @@ class PipelineSession:
                 "total_segments": segment_id,
             })
         except Exception as e:
-            log.exception("LLM/TTS error sentence=%d: %s", sentence_id, e)
-            await self._send_json({
-                "type": "error",
-                "turn_id": turn_seq,
-                "client_turn_id": client_turn_id,
-                "sentence_id": sentence_id,
-                "message": str(e),
-            })
+            await self._send_error(
+                code="LLM_FAILED",
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                exc=e,
+                log_message="LLM/TTS pipeline failed",
+            )
 
     async def _dispatch_tts_segment(
         self,
@@ -511,7 +661,14 @@ class PipelineSession:
 
     async def on_audio(self, pcm_data: bytes):
         if not self._turn_started:
-            log.debug("Ignoring audio frame because no client turn is active")
+            if not self._warned_audio_without_turn:
+                self._warned_audio_without_turn = True
+                await self._send_error(
+                    code="TURN_NOT_ACTIVE",
+                    event_type="turn_rejected",
+                    retryable=False,
+                    log_message="Received audio before start_of_turn",
+                )
             return
 
         self._sentence_buf.extend(pcm_data)
@@ -529,13 +686,14 @@ class PipelineSession:
 
         if len(raw) < 8000:
             log.info("Skipping %s finalization because audio too short bytes=%d turn_seq=%d mode=%s", source, len(raw), turn_seq, input_mode)
-            await self._send_json({
-                "type": "turn_ignored",
-                "turn_id": turn_seq,
-                "client_turn_id": client_turn_id,
-                "input_mode": input_mode,
-                "message": "Audio was too short to transcribe.",
-            })
+            await self._send_error(
+                code="AUDIO_TOO_SHORT",
+                event_type="turn_ignored",
+                retryable=False,
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                input_mode=input_mode,
+            )
             return
 
         sentence_id = self._sentence_id
@@ -543,7 +701,16 @@ class PipelineSession:
 
         stt_model = models.get(STT_MODEL_KEY)
         if stt_model is None:
-            raise RuntimeError("STT model is not loaded")
+            await self._send_error(
+                code="STT_UNAVAILABLE",
+                event_type="stt_error",
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                input_mode=input_mode,
+                log_message="Final STT requested before model load",
+            )
+            return
 
         def _final_stt():
             return transcribe_sync(stt_model, pcm_to_float(raw), beam_size=5)
@@ -557,17 +724,31 @@ class PipelineSession:
             "source": source,
             "audio_bytes": len(raw),
         })
-        text = await self.loop.run_in_executor(STT_EXECUTOR, _final_stt)
+        try:
+            text = await self.loop.run_in_executor(STT_EXECUTOR, _final_stt)
+        except Exception as e:
+            await self._send_error(
+                code="STT_FAILED",
+                event_type="stt_error",
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                input_mode=input_mode,
+                exc=e,
+                log_message="Final STT failed",
+            )
+            return
         if not text:
             log.warning("Final STT returned empty transcript source=%s sentence=%d", source, sentence_id)
-            await self._send_json({
-                "type": "turn_ignored",
-                "turn_id": turn_seq,
-                "client_turn_id": client_turn_id,
-                "sentence_id": sentence_id,
-                "input_mode": input_mode,
-                "message": "Final STT returned empty text.",
-            })
+            await self._send_error(
+                code="EMPTY_TRANSCRIPT",
+                event_type="turn_ignored",
+                retryable=False,
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                input_mode=input_mode,
+            )
             return
 
         intentional = input_mode in {"push_button", "wake_word"}
@@ -589,47 +770,68 @@ class PipelineSession:
 
         if not intentional:
             log.info("Ignoring non-client-activated turn sentence=%d input_mode=%s", sentence_id, input_mode)
-            await self._send_json({
-                "type": "turn_ignored",
-                "turn_id": turn_seq,
-                "client_turn_id": client_turn_id,
-                "sentence_id": sentence_id,
-                "input_mode": input_mode,
-                "message": "Ignored speech because no client wake activation was received.",
-            })
+            await self._send_error(
+                code="WAKE_NOT_CONFIRMED",
+                event_type="turn_ignored",
+                retryable=False,
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                input_mode=input_mode,
+            )
             return
 
         if not llm_text:
             log.info("Ignoring sentence=%d because only the wake word was detected", sentence_id)
-            await self._send_json({
-                "type": "turn_ignored",
-                "turn_id": turn_seq,
-                "client_turn_id": client_turn_id,
-                "sentence_id": sentence_id,
-                "input_mode": input_mode,
-                "message": "Wake word detected, but no request followed it.",
-            })
+            await self._send_error(
+                code="WAKE_ONLY",
+                event_type="turn_ignored",
+                retryable=False,
+                turn_id=turn_seq,
+                client_turn_id=client_turn_id,
+                sentence_id=sentence_id,
+                input_mode=input_mode,
+            )
             return
 
         self._dispatch_rte(llm_text)
-        asyncio.create_task(self._run_llm_tts(llm_text, turn_seq, client_turn_id, sentence_id))
+        self._track_background_task(
+            asyncio.create_task(self._run_llm_tts(llm_text, turn_seq, client_turn_id, sentence_id))
+        )
 
-    def cleanup(self):
+    async def cleanup(self):
         if self._stab_queue:
             self._stab_queue.cancel_all()
+            self._stab_queue = None
+        for task in list(self._background_tasks):
+            task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
 
     async def on_start_of_turn(self, payload: dict[str, Any]) -> None:
         input_mode = normalize_input_mode(payload)
         client_turn_id = payload.get("turn_id")
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
         if self._sentence_buf:
             log.info("Resetting buffered audio bytes=%d due to new start_of_turn input_mode=%s", len(self._sentence_buf), input_mode)
         self._reset_audio_buffers()
         self._begin_turn(input_mode, client_turn_id=client_turn_id)
+        log.info(
+            "Wake sequence accepted session=%s turn=%s mode=%s wakeword=%s score=%s",
+            self.session_id,
+            client_turn_id,
+            input_mode,
+            metadata.get("wakeword"),
+            metadata.get("wakeword_score"),
+        )
         await self._send_json({
             "type": "turn_started",
             "turn_id": self._turn_seq,
             "client_turn_id": self._client_turn_id,
             "input_mode": self._turn_input_mode,
+            "activation_mode": self._activation_mode,
+            "wakeword": metadata.get("wakeword"),
+            "wakeword_score": metadata.get("wakeword_score"),
         })
 
     async def on_end_of_turn(self, payload: dict[str, Any]) -> None:
@@ -670,48 +872,75 @@ class PipelineSession:
             if self._turn_started:
                 self._close_turn()
                 self._reset_audio_buffers()
+            await self._send_error(
+                code="AUDIO_TOO_SHORT",
+                event_type="turn_ignored",
+                retryable=False,
+                turn_id=self._turn_seq,
+                client_turn_id=client_turn_id,
+                input_mode=input_mode,
+            )
             return
         await self._finalize_turn(f"client:{reason}")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    log.info("Loading Whisper large-v3-turbo on CUDA...")
-    load_stt_model(models)
-    log.info("Whisper ready ✓")
-
-    log.info("Loading Kokoro TTS...")
-    load_tts_models(models)
-    log.info("Kokoro ready ✓ voices preloaded english=%s hindi=%s", ENGLISH_TTS_VOICE, HINDI_TTS_VOICE)
-
-    load_groq_client(models)
-    log.info("Groq client ready ✓")
-
-    load_rte_model(models)
-
+    tunnel = None
     try:
-        secrets = UserSecretsClient()
-        ngrok_key = secrets.get_secret("NGROK_TOKEN")
-        ngrok.set_auth_token(ngrok_key)
-        tunnel = ngrok.connect(PORT)
-        ws_url = tunnel.public_url.replace("http", "ws") + "/ws"
-        print(f"\n{'=' * 60}")
-        print(f"  WebSocket: {ws_url}")
-        print("")
-        print("  <- send    raw PCM s16le 16 kHz mono (bytes)")
-        print("  -> receive {type:'turn_started'} / {type:'speech_end_received'}")
-        print("  -> receive {type:'stt_partial'} / {type:'stt_final'}")
-        print("  -> receive {type:'llm_started'} / {type:'llm_token'} / {type:'llm_finished'}")
-        print("  -> receive {type:'tts_started'} / {type:'tts_segment_start'} / {type:'tts_segment_end'} / {type:'tts_finished'}")
-        print("  -> receive {type:'rte_tick'} / {type:'tool_call'}")
-        print("  -> receive binary frames           TTS PCM (6-byte header)")
-        print(f"{'=' * 60}\n")
-    except Exception as e:
-        log.warning("ngrok error: %s", e)
+        log.info("Loading Whisper large-v3-turbo on CUDA...")
+        load_stt_model(models)
+        log.info("Whisper ready ✓")
 
-    yield
+        log.info("Loading Kokoro TTS...")
+        load_tts_models(models)
+        log.info("Kokoro ready ✓ voices preloaded english=%s hindi=%s", ENGLISH_TTS_VOICE, HINDI_TTS_VOICE)
 
-    log.info("Shutting down...")
+        load_groq_client(models)
+        log.info("Groq client ready ✓")
+
+        load_rte_model(models)
+
+        try:
+            secrets = UserSecretsClient()
+            ngrok_key = secrets.get_secret("NGROK_TOKEN")
+            ngrok.set_auth_token(ngrok_key)
+            tunnel = ngrok.connect(PORT)
+            ws_url = tunnel.public_url.replace("http", "ws") + "/ws"
+            print(f"\n{'=' * 60}")
+            print(f"  WebSocket: {ws_url}")
+            print("")
+            print("  <- send    {type:'start_of_turn', input_mode:'wake_word'}")
+            print("  <- send    raw PCM s16le 16 kHz mono (bytes)")
+            print("  <- send    {type:'end_of_turn'}")
+            print("  -> receive {type:'turn_started'} / {type:'speech_end_received'} / {type:'turn_ignored'}")
+            print("  -> receive {type:'stt_partial'} / {type:'stt_final'} / {type:'stt_error'}")
+            print("  -> receive {type:'llm_started'} / {type:'llm_token'} / {type:'llm_finished'}")
+            print("  -> receive {type:'tts_started'} / {type:'tts_segment_start'} / {type:'tts_segment_end'} / {type:'tts_finished'} / {type:'tts_error'}")
+            print("  -> receive {type:'rte_tick'} / {type:'tool_call'} / {type:'rte_error'}")
+            print("  -> receive {type:'error'} with sanitized code/message/request_id")
+            print("  -> receive binary frames           TTS PCM (6-byte header)")
+            print(f"{'=' * 60}\n")
+        except Exception as e:
+            log.warning("ngrok error: %s", e)
+
+        yield
+    finally:
+        log.info("Shutting down server resources...")
+        if tunnel is not None:
+            with contextlib.suppress(Exception):
+                ngrok.disconnect(tunnel.public_url)
+        with contextlib.suppress(Exception):
+            ngrok.kill()
+        for name, executor in (
+            ("stt", STT_EXECUTOR),
+            ("tts", TTS_EXECUTOR),
+            ("rte", RTE_EXECUTOR),
+        ):
+            log.info("Stopping %s executor", name)
+            executor.shutdown(wait=False, cancel_futures=True)
+        models.clear()
+        log.info("Shutdown complete")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -727,7 +956,7 @@ async def ws_endpoint(websocket: WebSocket):
     await websocket.accept()
     loop = asyncio.get_event_loop()
     session = PipelineSession(websocket, loop)
-    log.info("Client connected")
+    log.info("Client connected session=%s", session.session_id)
 
     try:
         while True:
@@ -737,25 +966,58 @@ async def ws_endpoint(websocket: WebSocket):
             elif "text" in msg and msg["text"]:
                 try:
                     ctrl = json.loads(msg["text"])
-                    if isinstance(ctrl, dict):
-                        history = ctrl.get("chathistory", ctrl.get("chat_history"))
-                        if history is not None:
-                            session.update_chat_history(history)
-                            log.debug("Updated chat history entries=%d", len(session._chat_history))
-                        elif ctrl.get("type") == "start_of_turn":
-                            await session.on_start_of_turn(ctrl)
-                        elif ctrl.get("type") == "end_of_turn":
-                            await session.on_end_of_turn(ctrl)
-                        else:
-                            log.debug("Control: %s", ctrl)
-                except Exception:
-                    pass
+                except json.JSONDecodeError as e:
+                    await session._send_error(
+                        code="BAD_REQUEST",
+                        event_type="control_rejected",
+                        retryable=False,
+                        exc=e,
+                        log_message="Malformed websocket control JSON",
+                    )
+                    continue
+
+                if not isinstance(ctrl, dict):
+                    await session._send_error(
+                        code="BAD_REQUEST",
+                        event_type="control_rejected",
+                        retryable=False,
+                        log_message="Non-object websocket control payload",
+                    )
+                    continue
+
+                request_id = str(ctrl.get("request_id") or uuid4().hex[:12])
+                try:
+                    history = ctrl.get("chathistory", ctrl.get("chat_history"))
+                    if history is not None:
+                        session.update_chat_history(history)
+                        log.debug("Updated chat history entries=%d session=%s", len(session._chat_history), session.session_id)
+                    elif ctrl.get("type") == "start_of_turn":
+                        await session.on_start_of_turn(ctrl)
+                    elif ctrl.get("type") == "end_of_turn":
+                        await session.on_end_of_turn(ctrl)
+                    else:
+                        await session._send_error(
+                            code="BAD_REQUEST",
+                            request_id=request_id,
+                            event_type="control_rejected",
+                            retryable=False,
+                            log_message="Unknown websocket control type",
+                            control_type=ctrl.get("type"),
+                        )
+                except Exception as e:
+                    await session._send_error(
+                        code="INTERNAL_ERROR",
+                        request_id=request_id,
+                        exc=e,
+                        log_message="Websocket control handling failed",
+                    )
     except WebSocketDisconnect:
-        log.info("Client disconnected")
+        log.info("Client disconnected session=%s", session.session_id)
     except Exception as e:
-        log.exception("WS error: %s", e)
+        log.exception("WS error session=%s: %s", session.session_id, e)
     finally:
-        session.cleanup()
+        await session.cleanup()
+        log.info("Client cleanup complete session=%s", session.session_id)
 
 
 async def serve_async() -> None:
