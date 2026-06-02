@@ -13,8 +13,128 @@ log = logging.getLogger("pipeline")
 
 TOOLS_ENGINE_KEY = "tools_engine"
 MAX_DISCOVERED_TOOLS = 3
+MIN_TOOL_CONFIDENCE = 0.45
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+_MATH_EXPR_RE = re.compile(r"\d+\s*(?:[+\-*/%]|\*\*)\s*\d+")
+
+_SYMBOL_WORDS = {
+    "+": " plus add addition sum",
+    "-": " minus subtract subtraction difference",
+    "*": " multiply multiplication times product",
+    "/": " divide division quotient",
+    "%": " modulo remainder percent",
+    "=": " equals result answer",
+    "(": " parentheses bracket",
+    ")": " parentheses bracket",
+}
+
+_STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "can",
+    "do",
+    "for",
+    "from",
+    "how",
+    "i",
+    "in",
+    "is",
+    "it",
+    "me",
+    "my",
+    "of",
+    "on",
+    "or",
+    "please",
+    "tell",
+    "the",
+    "this",
+    "to",
+    "was",
+    "when",
+    "where",
+    "who",
+    "why",
+    "what",
+    "whats",
+    "which",
+    "with",
+    "you",
+    "your",
+}
+
+_INFO_QUERY_PREFIXES = (
+    "who is",
+    "what is",
+    "what are",
+    "tell me about",
+    "explain",
+    "define",
+    "give me info",
+    "information on",
+    "history of",
+)
+
+_SYSTEM_TERMS = {
+    "cpu",
+    "core",
+    "disk",
+    "gpu",
+    "hardware",
+    "load",
+    "memory",
+    "processor",
+    "ram",
+    "resource",
+    "resources",
+    "stats",
+    "status",
+    "storage",
+    "system",
+    "temperature",
+    "thermal",
+    "usage",
+}
+
+_TIME_TERMS = {"time", "date", "day", "clock", "today", "now", "timezone", "calendar"}
+_MATH_TERMS = {
+    "add",
+    "addition",
+    "answer",
+    "arithmetic",
+    "calculate",
+    "calculator",
+    "compute",
+    "divide",
+    "division",
+    "equal",
+    "equals",
+    "equation",
+    "expression",
+    "math",
+    "minus",
+    "mod",
+    "modulo",
+    "multiply",
+    "plus",
+    "product",
+    "remainder",
+    "result",
+    "solve",
+    "subtract",
+    "sum",
+    "times",
+}
+_APP_TERMS = {"app", "application", "browser", "chrome", "launch", "open", "program", "run", "software", "spotify", "start", "terminal"}
+_SCREENSHOT_TERMS = {"capture", "display", "image", "monitor", "photo", "screen", "screenshot", "snap", "snapshot"}
+_ACTION_TERMS = _APP_TERMS | _SCREENSHOT_TERMS | {"execute", "tool", "client", "device"}
 
 
 SEARCH_TOOLS_SCHEMA = {
@@ -42,6 +162,13 @@ class ToolRecord:
     schema: dict[str, Any]
     metadata: dict[str, Any]
     search_text: str
+
+
+@dataclass(frozen=True)
+class ToolSearchHit:
+    record: ToolRecord
+    confidence: float
+    vector_score: float
 
 
 class ToolsEngine:
@@ -105,9 +232,19 @@ class ToolsEngine:
             name,
             description,
             self._parameter_text(parameters),
-            " ".join(str(k) for k in metadata.get("keywords", []) if k),
+            " ".join(self._metadata_strings(metadata, "aliases")),
+            " ".join(self._metadata_strings(metadata, "keywords")),
+            " ".join(self._metadata_strings(metadata, "example_queries")),
         ])
         return ToolRecord(name=name, schema=schema, metadata={**metadata, "route": route}, search_text=search_text)
+
+    def _metadata_strings(self, metadata: dict[str, Any], key: str) -> list[str]:
+        value = metadata.get(key)
+        if isinstance(value, list):
+            return [str(item) for item in value if item]
+        if isinstance(value, str) and value.strip():
+            return [value.strip()]
+        return []
 
     def _parameter_text(self, parameters: dict[str, Any]) -> str:
         props = parameters.get("properties")
@@ -131,8 +268,144 @@ class ToolsEngine:
         except Exception as exc:
             log.debug("Could not write tools index cache marker: %s", exc)
 
+    def _normalize_text(self, text: str) -> str:
+        return " ".join(str(text or "").replace("_", " ").lower().split())
+
     def _tokens(self, text: str) -> list[str]:
-        return [t.lower() for t in _TOKEN_RE.findall(text or "") if len(t) > 1]
+        expanded = self._expand_query_text(self._normalize_text(text))
+        return [
+            token
+            for token in (t.lower() for t in _TOKEN_RE.findall(expanded))
+            if len(token) > 1 and token not in _STOP_WORDS
+        ]
+
+    def _meaningful_tokens(self, text: str) -> set[str]:
+        return set(self._tokens(text))
+
+    def _tool_phrases(self, record: ToolRecord) -> list[str]:
+        function = record.schema["function"]
+        metadata = record.metadata
+        phrases = [
+            record.name,
+            function.get("description", ""),
+            *self._metadata_strings(metadata, "aliases"),
+            *self._metadata_strings(metadata, "keywords"),
+            *self._metadata_strings(metadata, "example_queries"),
+        ]
+        return [self._normalize_text(str(phrase)) for phrase in phrases if self._normalize_text(str(phrase))]
+
+    def _tool_profile(self, record: ToolRecord) -> dict[str, bool]:
+        function = record.schema["function"]
+        combined = self._normalize_text(
+            " ".join([
+                record.name,
+                function.get("description", ""),
+                " ".join(self._metadata_strings(record.metadata, "keywords")),
+            ])
+        )
+        tokens = self._meaningful_tokens(combined)
+        return {
+            "is_time_tool": bool(tokens & _TIME_TERMS),
+            "is_math_tool": bool(tokens & _MATH_TERMS),
+            "is_system_tool": bool(tokens & _SYSTEM_TERMS),
+            "is_app_tool": bool(tokens & _APP_TERMS),
+            "is_screenshot_tool": bool(tokens & _SCREENSHOT_TERMS),
+            "is_client_tool": str(record.metadata.get("route") or "server").lower() == "client",
+            "is_action_tool": bool(tokens & _ACTION_TERMS),
+        }
+
+    def _query_profile(self, query: str) -> dict[str, Any]:
+        normalized = self._normalize_text(query)
+        tokens = self._meaningful_tokens(query)
+        has_number = any(ch.isdigit() for ch in query or "")
+        return {
+            "normalized": normalized,
+            "tokens": tokens,
+            "is_info_query": normalized.startswith(_INFO_QUERY_PREFIXES),
+            "is_time_query": bool(tokens & _TIME_TERMS),
+            "is_math_query": bool(tokens & _MATH_TERMS) or bool(_MATH_EXPR_RE.search(query or "")),
+            "is_system_query": bool(tokens & _SYSTEM_TERMS),
+            "is_app_query": bool(tokens & _APP_TERMS),
+            "is_screenshot_query": bool(tokens & _SCREENSHOT_TERMS),
+            "has_action_terms": bool(tokens & _ACTION_TERMS),
+            "has_number": has_number,
+        }
+
+    def _lexical_overlap_score(self, query_tokens: set[str], tool_tokens: set[str]) -> float:
+        if not query_tokens or not tool_tokens:
+            return 0.0
+        overlap = len(query_tokens & tool_tokens)
+        if overlap <= 0:
+            return 0.0
+        recall = overlap / len(query_tokens)
+        precision = overlap / len(tool_tokens)
+        return min(1.0, (recall * 0.75) + (precision * 0.25))
+
+    def _phrase_match_bonus(self, query_text: str, phrases: list[str], tool_name: str) -> float:
+        bonus = 0.0
+        normalized_tool_name = self._normalize_text(tool_name)
+        for phrase in phrases:
+            if not phrase:
+                continue
+            if query_text == phrase:
+                bonus = max(bonus, 0.24)
+            elif phrase in query_text:
+                bonus = max(bonus, 0.16)
+            elif len(phrase) > 8 and query_text in phrase:
+                bonus = max(bonus, 0.08)
+        if normalized_tool_name and normalized_tool_name in query_text:
+            bonus = max(bonus, 0.12)
+        return bonus
+
+    def _intent_adjustment(self, query_profile: dict[str, Any], tool_profile: dict[str, bool]) -> float:
+        adjustment = 0.0
+        if query_profile["is_time_query"] and tool_profile["is_time_tool"]:
+            adjustment += 0.18
+        if query_profile["is_math_query"] and tool_profile["is_math_tool"]:
+            adjustment += 0.22
+        if query_profile["is_system_query"] and tool_profile["is_system_tool"]:
+            adjustment += 0.18
+        if query_profile["is_app_query"] and tool_profile["is_app_tool"]:
+            adjustment += 0.16
+        if query_profile["is_screenshot_query"] and tool_profile["is_screenshot_tool"]:
+            adjustment += 0.18
+        if query_profile["is_app_query"] and tool_profile["is_screenshot_tool"] and not tool_profile["is_app_tool"]:
+            adjustment -= 0.22
+        if query_profile["is_screenshot_query"] and tool_profile["is_app_tool"] and not tool_profile["is_screenshot_tool"]:
+            adjustment -= 0.25
+        if query_profile["is_system_query"] and not tool_profile["is_system_tool"]:
+            adjustment -= 0.10
+        if query_profile["is_time_query"] and not tool_profile["is_time_tool"]:
+            adjustment -= 0.08
+        if query_profile["is_info_query"] and tool_profile["is_action_tool"] and not query_profile["has_action_terms"]:
+            adjustment -= 0.18
+        if query_profile["has_number"] and tool_profile["is_math_tool"] and query_profile["is_math_query"]:
+            adjustment += 0.08
+        if query_profile["has_action_terms"] and tool_profile["is_client_tool"]:
+            adjustment += 0.04
+        return adjustment
+
+    def _rerank_score(self, query_profile: dict[str, Any], record: ToolRecord, vector_score: float) -> float:
+        phrases = self._tool_phrases(record)
+        tool_tokens = {token for phrase in phrases for token in self._meaningful_tokens(phrase)}
+        lexical_score = self._lexical_overlap_score(query_profile["tokens"], tool_tokens)
+        phrase_bonus = self._phrase_match_bonus(query_profile["normalized"], phrases, record.name)
+        intent_bonus = self._intent_adjustment(query_profile, self._tool_profile(record))
+        score = (vector_score * 0.68) + (lexical_score * 0.22) + phrase_bonus + intent_bonus
+        return max(0.0, min(1.0, score))
+
+    def _expand_query_text(self, text: str) -> str:
+        text = text or ""
+        additions: list[str] = []
+        for symbol, words in _SYMBOL_WORDS.items():
+            if symbol in text:
+                additions.append(words)
+        if _MATH_EXPR_RE.search(text):
+            additions.append("math calculate compute arithmetic expression result solve")
+        lowered = text.lower()
+        if any(word in lowered for word in ("what is", "equals", "equal to", "solve", "answer")) and any(ch.isdigit() for ch in text):
+            additions.append("math calculate compute arithmetic expression result")
+        return " ".join([text, *additions])
 
     def _build_index(self) -> None:
         docs = {name: self._tokens(record.search_text) for name, record in self.records.items()}
@@ -186,50 +459,165 @@ class ToolsEngine:
         except Exception as exc:
             log.debug("FAISS unavailable for tools search, using lexical fallback: %s", exc)
 
-    def prefetch(self, query: str, limit: int = MAX_DISCOVERED_TOOLS) -> list[dict[str, Any]]:
-        return [record.schema for record in self.search_records(query, limit)]
+    def prefetch(
+        self,
+        query: str,
+        limit: int = MAX_DISCOVERED_TOOLS,
+        min_confidence: float = MIN_TOOL_CONFIDENCE,
+    ) -> list[dict[str, Any]]:
+        return [record.schema for record in self.search_records(query, limit, min_confidence)]
 
-    def search_tools(self, query: str, limit: int = MAX_DISCOVERED_TOOLS) -> dict[str, Any]:
-        records = self.search_records(query, limit)
+    def search_tools(
+        self,
+        query: str,
+        limit: int = MAX_DISCOVERED_TOOLS,
+        min_confidence: float = MIN_TOOL_CONFIDENCE,
+    ) -> dict[str, Any]:
+        hits = self._ranked_hits(query, limit, min_confidence)
         return {
             "ok": True,
             "query": query,
+            "min_confidence": min_confidence,
+            "returned_count": len(hits),
             "tools": [
-                {
-                    "name": record.name,
-                    "schema": record.schema,
-                    "route": record.metadata.get("route", "server"),
-                }
-                for record in records
+                self.recommendation_details(hit.record, rank=rank, confidence=hit.confidence)
+                for rank, hit in enumerate(hits, start=1)
             ],
         }
 
-    def search_records(self, query: str, limit: int = MAX_DISCOVERED_TOOLS) -> list[ToolRecord]:
+    def recommendation_details(
+        self,
+        record: ToolRecord,
+        rank: int | None = None,
+        confidence: float | None = None,
+    ) -> dict[str, Any]:
+        function = record.schema["function"]
+        parameters = function.get("parameters", {})
+        required = parameters.get("required", []) if isinstance(parameters, dict) else []
+        properties = parameters.get("properties", {}) if isinstance(parameters, dict) else {}
+        return {
+            "name": record.name,
+            "rank": rank,
+            "confidence_score": round(confidence, 4) if confidence is not None else None,
+            "route": record.metadata.get("route", "server"),
+            "schema": record.schema,
+            "syntax": {
+                "type": "function",
+                "name": record.name,
+                "arguments_schema": parameters,
+                "required": required,
+                "example_call": {
+                    "name": record.name,
+                    "arguments": self._example_arguments(properties, required),
+                },
+            },
+            "details": {
+                "description": function.get("description", ""),
+                "parameters": [
+                    {
+                        "name": key,
+                        "type": value.get("type", "any") if isinstance(value, dict) else "any",
+                        "required": key in required,
+                        "description": value.get("description", "") if isinstance(value, dict) else "",
+                        "enum": value.get("enum") if isinstance(value, dict) else None,
+                    }
+                    for key, value in properties.items()
+                ],
+            },
+            "context": {
+                "route": record.metadata.get("route", "server"),
+                "aliases": self._metadata_strings(record.metadata, "aliases"),
+                "keywords": self._metadata_strings(record.metadata, "keywords"),
+                "example_queries": self._metadata_strings(record.metadata, "example_queries"),
+                "timeout_ms": record.metadata.get("timeout_ms"),
+                "use_when": function.get("description", ""),
+            },
+        }
+
+    def _example_arguments(self, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+        examples: dict[str, Any] = {}
+        for key in required:
+            spec = properties.get(key, {})
+            if not isinstance(spec, dict):
+                examples[key] = "value"
+                continue
+            enum = spec.get("enum")
+            if isinstance(enum, list) and enum:
+                examples[key] = enum[0]
+            elif spec.get("type") == "boolean":
+                examples[key] = True
+            elif spec.get("type") in {"number", "integer"}:
+                examples[key] = 0
+            elif key == "expression":
+                examples[key] = "2 + 2"
+            else:
+                examples[key] = "value"
+        return examples
+
+    def search_records(
+        self,
+        query: str,
+        limit: int = MAX_DISCOVERED_TOOLS,
+        min_confidence: float = MIN_TOOL_CONFIDENCE,
+    ) -> list[ToolRecord]:
+        return [hit.record for hit in self._ranked_hits(query, limit, min_confidence)]
+
+    def _ranked_hits(
+        self,
+        query: str,
+        limit: int = MAX_DISCOVERED_TOOLS,
+        min_confidence: float = MIN_TOOL_CONFIDENCE,
+    ) -> list[ToolSearchHit]:
         query_vector = self._vectorize_query(query)
+        limit = max(1, min(int(limit), MAX_DISCOVERED_TOOLS))
+        min_confidence = max(0.0, min(float(min_confidence), 1.0))
         if not any(query_vector):
             return []
-        limit = max(1, min(int(limit), MAX_DISCOVERED_TOOLS))
+
+        query_profile = self._query_profile(query)
+        candidates: list[tuple[float, str]] = []
         if self._faiss_index is not None:
             try:
                 import numpy as np  # type: ignore
 
-                scores, indexes = self._faiss_index.search(np.array([query_vector], dtype="float32"), limit)
-                records: list[ToolRecord] = []
+                search_limit = min(max(limit * 5, 8), len(self._faiss_names))
+                scores, indexes = self._faiss_index.search(np.array([query_vector], dtype="float32"), search_limit)
                 for score, idx in zip(scores[0], indexes[0]):
                     if idx < 0 or score <= 0:
                         continue
                     name = self._faiss_names[int(idx)]
-                    records.append(self.records[name])
-                return records
+                    candidates.append((float(score), name))
             except Exception as exc:
                 log.debug("FAISS tool search failed, using fallback: %s", exc)
-        scored = []
-        for name, vector in self._vectors.items():
-            score = sum(a * b for a, b in zip(query_vector, vector))
-            if score > 0:
-                scored.append((score, name))
-        scored.sort(reverse=True)
-        return [self.records[name] for _, name in scored[:limit]]
+                candidates = []
+
+        if not candidates:
+            for name, vector in self._vectors.items():
+                score = sum(a * b for a, b in zip(query_vector, vector))
+                if score > 0:
+                    candidates.append((score, name))
+
+        seen: set[str] = set()
+        hits: list[ToolSearchHit] = []
+        for vector_score, name in candidates:
+            if name in seen or name not in self.records:
+                continue
+            seen.add(name)
+            record = self.records[name]
+            confidence = self._rerank_score(query_profile, record, vector_score)
+            hits.append(ToolSearchHit(record=record, confidence=confidence, vector_score=vector_score))
+
+        for record in self.records.values():
+            if record.name in seen:
+                continue
+            confidence = self._rerank_score(query_profile, record, 0.0)
+            if confidence <= 0:
+                continue
+            hits.append(ToolSearchHit(record=record, confidence=confidence, vector_score=0.0))
+            seen.add(record.name)
+
+        hits.sort(key=lambda hit: (hit.confidence, hit.vector_score, hit.record.name), reverse=True)
+        return [hit for hit in hits if hit.confidence >= min_confidence][:limit]
 
     def tool_metadata(self, name: str) -> dict[str, Any]:
         if name == "search_tools":

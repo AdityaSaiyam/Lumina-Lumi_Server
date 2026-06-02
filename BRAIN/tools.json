@@ -23,7 +23,9 @@
     "x_lumi": {
       "route": "server",
       "enabled": true,
-      "keywords": ["hardware", "cpu", "ram", "memory", "disk", "temperature", "gpu", "stats"],
+      "aliases": ["system status", "hardware stats", "resource usage", "server performance"],
+      "keywords": ["hardware", "cpu", "processor", "core", "usage", "load", "ram", "memory", "free memory", "disk", "storage", "temperature", "thermal", "gpu", "system", "stats", "status", "performance", "resource"],
+      "example_queries": ["how is the server doing", "check cpu and memory", "show system stats", "what is my disk usage"],
       "timeout_ms": 3000
     }
   },
@@ -46,7 +48,9 @@
     "x_lumi": {
       "route": "server",
       "enabled": true,
-      "keywords": ["time", "date", "clock", "today", "now"],
+      "aliases": ["check time", "current date", "time now", "server clock"],
+      "keywords": ["time", "date", "clock", "today", "now", "current time", "what time", "day", "timezone", "local time", "server time", "calendar"],
+      "example_queries": ["what time is it", "what is today's date", "get the current time", "show local server time"],
       "timeout_ms": 1000
     }
   },
@@ -69,7 +73,9 @@
     "x_lumi": {
       "route": "server",
       "enabled": true,
-      "keywords": ["math", "calculate", "compute", "solve", "arithmetic", "result"],
+      "aliases": ["math", "solve", "calculator", "evaluate expression"],
+      "keywords": ["math", "calculate", "calculator", "compute", "solve", "arithmetic", "expression", "equation", "result", "answer", "equals", "equal to", "plus", "add", "addition", "sum", "+", "minus", "subtract", "subtraction", "-", "multiply", "times", "product", "*", "divide", "division", "quotient", "/", "modulo", "mod", "remainder", "percent", "%", "parentheses", "brackets"],
+      "example_queries": ["what is 25 * 4", "calculate 12 plus 7", "solve 10 / 2", "evaluate 3 ** 2"],
       "timeout_ms": 1000
     }
   },
@@ -92,7 +98,9 @@
     "x_lumi": {
       "route": "client",
       "enabled": true,
-      "keywords": ["open", "launch", "start", "application", "client", "device"],
+      "aliases": ["launch app", "start app", "open program", "run application"],
+      "keywords": ["open", "launch", "start", "run", "application", "app", "program", "software", "client", "device", "phone", "computer", "desktop", "chrome", "browser", "spotify", "terminal"],
+      "example_queries": ["open chrome", "launch spotify", "start terminal", "open the browser"],
       "timeout_ms": 8000
     }
   },
@@ -115,7 +123,9 @@
     "x_lumi": {
       "route": "client",
       "enabled": true,
-      "keywords": ["screenshot", "capture", "screen", "snap", "client", "device"],
+      "aliases": ["capture screen", "screen capture", "take a screenshot", "snap screen"],
+      "keywords": ["screenshot", "capture", "screen", "snap", "snapshot", "photo", "image", "display", "monitor", "client", "device", "desktop"],
+      "example_queries": ["take a screenshot", "capture my screen", "snap the desktop", "save a screen image"],
       "timeout_ms": 8000
     }
   }
