@@ -82,6 +82,110 @@
   {
     "type": "function",
     "function": {
+      "name": "location",
+      "description": "Gets the current physical location based on the server's public IP address.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    "x_lumi": {
+      "route": "client",
+      "enabled": true,
+      "aliases": ["where am i", "my location", "get city", "current location"],
+      "keywords": ["ip", "location", "gps", "coordinates", "city", "region", "country", "where", "current place"],
+      "example_queries": ["where am i right now", "what is my current location", "get my city from IP"],
+      "timeout_ms": 4000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "description": "Gets current real weather data for a city, or for the current IP location when location is here.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "location": {
+            "type": "string",
+            "description": "City name, coordinates, or here for the current IP location."
+          }
+        },
+        "required": ["location"]
+      }
+    },
+    "x_lumi": {
+      "route": "server",
+      "enabled": true,
+      "aliases": ["check weather", "forecast", "is it raining", "temperature outside"],
+      "keywords": ["weather", "temperature", "rain", "sun", "climate", "humidity", "wind", "forecast", "current weather", "condition"],
+      "example_queries": ["what is the weather in indore", "is it going to rain today", "weather here", "how hot is it outside"],
+      "timeout_ms": 6000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "search",
+      "description": "Searches the web for up-to-date information and returns concise source snippets.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "The web search query."
+          },
+          "max_results": {
+            "type": "integer",
+            "description": "Optional number of results to return, from 1 to 8."
+          },
+          "search_depth": {
+            "type": "string",
+            "enum": ["basic", "advanced"],
+            "description": "Optional Tavily search depth."
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    "x_lumi": {
+      "route": "server",
+      "enabled": true,
+      "aliases": ["web search", "search internet", "look it up", "latest info", "research"],
+      "keywords": ["search", "web", "internet", "latest", "current", "news", "research", "lookup", "sources", "tavily", "online"],
+      "example_queries": ["search the web for latest AI news", "look up current cricket score", "find sources about weatherapi docs"],
+      "timeout_ms": 12000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "wiki",
+      "description": "Searches Wikipedia for a short summary of a topic.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Topic to search on Wikipedia."
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    "x_lumi": {
+      "route": "server",
+      "enabled": true,
+      "aliases": ["wikipedia", "who is", "what is", "tell me about", "give me a summary of"],
+      "keywords": ["wiki", "wikipedia", "summary", "encyclopedia", "info", "fact", "biography", "history", "explain"],
+      "example_queries": ["who is nikola tesla", "what is photosynthesis", "wikipedia search for india", "tell me about python language"],
+      "timeout_ms": 6000
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "open_app",
       "description": "Requests the connected client device to open an application.",
       "parameters": {
