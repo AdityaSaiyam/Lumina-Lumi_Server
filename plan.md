@@ -44,4 +44,4 @@ Improve the terminal logging in the Lumina Lumi Server to clearly and profession
 2. Add a wrapper in `route_tool` to log the initiation.
 3. Capture the result from both server execution (`execute_tool`) and client execution (`_route_client_tool`).
 4. Log the result or error prominently before returning it.
-5. Refine error handling in `BRAIN/tools.py` to ensure all exceptions are caught and passed back to the router for consistent error logging.
+5. Refine error handling in `BRAIN/tools.py` to ensure all exceptions are caught and passed back to the router for consistent error logging.e
