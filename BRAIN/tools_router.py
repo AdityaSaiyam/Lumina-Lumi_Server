@@ -1,9 +1,78 @@
 import asyncio
 import json
+import logging
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.syntax import Syntax
+    from rich.text import Text
+    console = Console()
+    HAS_RICH = True
+except ImportError:
+    HAS_RICH = False
+
 from BRAIN.tools import execute_tool
+
+log = logging.getLogger("pipeline")
+
+
+def _truncate_output(data: Any, max_len: int = 1500) -> str:
+    if isinstance(data, str):
+        text = data
+    else:
+        text = json.dumps(data, indent=2, default=str)
+    if len(text) > max_len:
+        return text[:max_len] + f"\n... [TRUNCATED {len(text) - max_len} chars]"
+    return text
+
+
+def _log_tool_call(tool_name: str, route: str, args: dict[str, Any]):
+    if HAS_RICH:
+        args_str = json.dumps(args, indent=2, default=str)
+        panel = Panel(
+            Syntax(args_str, "json", theme="monokai", background_color="default"),
+            title=f"[bold blue]🛠️  TOOL CALL: {tool_name}[/bold blue]",
+            subtitle=f"[italic cyan]Route: {route}[/italic cyan]",
+            border_style="blue",
+            expand=False
+        )
+        console.print(panel)
+    else:
+        log.info("🛠️ TOOL CALL: %s | Route: %s | Args: %s", tool_name, route, json.dumps(args, default=str))
+
+
+def _log_tool_result(tool_name: str, route: str, result: dict[str, Any]):
+    is_error = not result.get("ok")
+    if HAS_RICH:
+        if is_error:
+            error_msg = str(result.get("error", "Unknown error"))
+            panel = Panel(
+                Text(error_msg, style="bold red"),
+                title=f"[bold red]❌ TOOL ERROR: {tool_name}[/bold red]",
+                subtitle=f"[italic cyan]Route: {route}[/italic cyan]",
+                border_style="red",
+                expand=False
+            )
+            console.print(panel)
+        else:
+            output_str = _truncate_output(result.get("result"))
+            panel = Panel(
+                Syntax(output_str, "json", theme="monokai", background_color="default"),
+                title=f"[bold green]✅ TOOL SUCCESS: {tool_name}[/bold green]",
+                subtitle=f"[italic cyan]Route: {route}[/italic cyan]",
+                border_style="green",
+                expand=False
+            )
+            console.print(panel)
+    else:
+        if is_error:
+            log.error("❌ TOOL ERROR: %s | Route: %s | Error: %s", tool_name, route, result.get("error"))
+        else:
+            output_str = _truncate_output(result.get("result"), max_len=500).replace("\n", " ")
+            log.info("✅ TOOL SUCCESS: %s | Route: %s | Result: %s", tool_name, route, output_str)
 
 
 SendJson = Callable[[dict[str, Any]], Awaitable[None]]
@@ -26,8 +95,10 @@ class ToolRouter:
         tool_call_id: str | None = None,
     ) -> dict[str, Any]:
         route = str(metadata.get("route") or "server").lower()
+        _log_tool_call(tool_name, route, args)
+        
         if route == "client":
-            return await self._route_client_tool(
+            result = await self._route_client_tool(
                 tool_name=tool_name,
                 args=args,
                 metadata=metadata,
@@ -36,9 +107,13 @@ class ToolRouter:
                 sentence_id=sentence_id,
                 tool_call_id=tool_call_id,
             )
-        if route != "server":
-            return {"ok": False, "tool": tool_name, "error": f"Unsupported tool route: {route}"}
-        return await asyncio.to_thread(execute_tool, tool_name, args)
+        elif route != "server":
+            result = {"ok": False, "tool": tool_name, "error": f"Unsupported tool route: {route}"}
+        else:
+            result = await asyncio.to_thread(execute_tool, tool_name, args)
+            
+        _log_tool_result(tool_name, route, result)
+        return result
 
     async def _route_client_tool(
         self,

@@ -692,8 +692,11 @@ class PipelineSession:
                             "args": args,
                         })
                         if isinstance(tools_engine, ToolsEngine) and tool_name == "search_tools":
+                            from BRAIN.tools_router import _log_tool_call, _log_tool_result
+                            _log_tool_call(tool_name, "server", args)
                             result = tools_engine.search_tools(str(args.get("query") or transcript))
                             active_tool_names.update(tools_engine.discovered_names_from_result(result))
+                            _log_tool_result(tool_name, "server", {"ok": True, "result": result})
                         elif isinstance(tools_engine, ToolsEngine):
                             result = await self._tools_router.route_tool(
                                 tool_name=tool_name,
