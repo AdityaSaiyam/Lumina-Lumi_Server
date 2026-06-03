@@ -1144,11 +1144,13 @@ async def ws_endpoint(websocket: WebSocket):
                     if history is not None:
                         session.update_chat_history(history)
                         log.debug("Updated chat history entries=%d session=%s", len(session._chat_history), session.session_id)
-                    elif ctrl.get("type") == "start_of_turn":
+
+                    msg_type = ctrl.get("type")
+                    if msg_type == "start_of_turn":
                         await session.on_start_of_turn(ctrl)
-                    elif ctrl.get("type") == "end_of_turn":
+                    elif msg_type == "end_of_turn":
                         await session.on_end_of_turn(ctrl)
-                    elif ctrl.get("type") == "TOOL_RES":
+                    elif msg_type == "TOOL_RES":
                         accepted = session.on_tool_result(ctrl)
                         await session._send_json({
                             "type": "tool_result_received",
@@ -1156,14 +1158,14 @@ async def ws_endpoint(websocket: WebSocket):
                             "tool_call_id": ctrl.get("tool_call_id"),
                             "accepted": accepted,
                         })
-                    else:
+                    elif msg_type is not None:
                         await session._send_error(
                             code="BAD_REQUEST",
                             request_id=request_id,
                             event_type="control_rejected",
                             retryable=False,
                             log_message="Unknown websocket control type",
-                            control_type=ctrl.get("type"),
+                            control_type=msg_type,
                         )
                 except Exception as e:
                     await session._send_error(

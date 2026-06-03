@@ -50,3 +50,4 @@ dist/
 *.egg-info/
 update_wakeword.py
 plan.md
+Wakeword.py
