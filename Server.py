@@ -1060,20 +1060,6 @@ async def lifespan(_: FastAPI):
             ws_url = tunnel.public_url.replace("http", "ws") + "/ws"
             print(f"\n{'=' * 60}")
             print(f"  WebSocket: {ws_url}")
-            print("")
-            print("  <- send    {type:'start_of_turn', input_mode:'wake_word'}")
-            print("  <- send    raw PCM s16le 16 kHz mono (bytes)")
-            print("  <- send    {type:'end_of_turn'}")
-            print("  -> receive {type:'turn_started'} / {type:'speech_end_received'} / {type:'turn_ignored'}")
-            print("  -> receive {type:'stt_partial'} / {type:'stt_final'} / {type:'stt_error'}")
-            print("  -> receive {type:'llm_started'} / {type:'llm_token'} / {type:'llm_finished'}")
-            print("  -> receive {type:'tools_prefetched'} / {type:'tool_call_started'} / {type:'tool_call_finished'}")
-            print("  -> receive {type:'client_tool_request'} then send {type:'TOOL_RES'} when client tools are supported")
-            print("  -> receive {type:'tts_started'} / {type:'tts_segment_start'} / {type:'tts_segment_end'} / {type:'tts_finished'} / {type:'tts_error'}")
-            print("  -> receive {type:'rte_tick'} / {type:'tool_call'} / {type:'rte_error'}")
-            print("  -> receive {type:'error'} with sanitized code/message/request_id")
-            print("  -> receive binary frames           TTS PCM (6-byte header)")
-            print(f"{'=' * 60}\n")
         except Exception as e:
             log.warning("ngrok error: %s", e)
 
