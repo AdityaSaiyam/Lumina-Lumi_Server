@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
-
+from fastapi.responses import JSONResponse
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from kaggle_secrets import UserSecretsClient
@@ -1086,9 +1086,9 @@ app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/ping")
-@app.get("/ping")
 async def ping():
-    return {"status": "ok"}  # FastAPI auto-serializes dicts to JSON
+    return JSONResponse(content={"status": "ok"}, status_code=200)
+
 
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
