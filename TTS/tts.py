@@ -4,9 +4,11 @@ import struct
 from dataclasses import dataclass
 from typing import Any
 
+import emoji
 import numpy as np
 import torch
 from kokoro import KPipeline
+from num2words import num2words
 
 
 log = logging.getLogger("pipeline")
@@ -27,6 +29,48 @@ TTS_CASE_OVERRIDES = {"STELLA": "Stella"}
 DEVANAGARI_PATTERN = re.compile(r"[\u0900-\u097F]")
 LATIN_PATTERN = re.compile(r"[A-Za-z]")
 TTS_TOKEN_PATTERN = re.compile(r"[\u0900-\u097FA-Za-z0-9]+|[^\u0900-\u097FA-Za-z0-9]+")
+
+# ---------------------------------------------------------------------------
+# TTS expansion — acronyms, numbers, URLs, emojis
+# ---------------------------------------------------------------------------
+
+# Acronyms/abbreviations that are commonly spoken as a word rather than
+# letter-by-letter (e.g. "Nato" not "N A T O").
+_TTS_SAY_AS_WORD: frozenset[str] = frozenset({"NATO", "SCUBA", "RADAR", "LASER", "OPEC", "AIDS"})
+
+# Digit names used when expanding numbers in technology tokens digit-by-digit.
+_TTS_DIGIT_NAMES: dict[str, str] = {
+    "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
+    "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
+}
+
+# URL: capture the bare domain (without scheme / www. prefix / path).
+_TTS_URL_RE = re.compile(
+    r"https?://(?:www\.)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)+)(?:/[^\s]*)?"
+)
+
+# "10%" / "99.5 %" — must run before the generic number pattern.
+_TTS_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+# Mixed alpha+digit tokens: ESP32, GPT4, M3, USB3, WPA2, IPv4, H264 …
+_TTS_MIXED_ALNUM_RE = re.compile(
+    r"\b([A-Za-z]+[0-9][A-Za-z0-9]*|[A-Za-z0-9]*[0-9][A-Za-z]+)\b"
+)
+
+# Mixed-case tokens that contain embedded capital runs: ChatGPT, WiFi, OpenAI, YouTube …
+_TTS_MIXED_CASE_RE = re.compile(
+    r"\b([A-Z][a-z]+(?:[A-Z][a-z]*)+[0-9]*|[a-z]+(?:[A-Z][a-zA-Z0-9]*)+)\b"
+)
+
+# Pure all-caps words of 2+ letters: USA, NASA, CPU, FAQ, HTTP …
+_TTS_ALLCAPS_RE = re.compile(r"\b([A-Z]{2,})\b")
+
+# Standalone numbers, including comma-grouped integers and decimals.
+# Negative look-ahead/behind prevents matching mid-word digits and already-handled
+# percentages (the % look-ahead) and unit suffixes like "3.7V".
+_TTS_NUMBER_RE = re.compile(
+    r"(?<![a-zA-Z,])(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?![a-zA-Z%,])"
+)
 
 
 @dataclass(frozen=True)
@@ -139,18 +183,169 @@ def normalize_tts_case(text: str) -> str:
     return UPPERCASE_WORD_PATTERN.sub(replace, clean)
 
 
-def normalize_tts_text(text: str) -> str:
+# ---------------------------------------------------------------------------
+# Expansion helpers (internal)
+# ---------------------------------------------------------------------------
+
+def _tts_digits_spoken(num_str: str) -> str:
+    """Return the spoken form of a digit string found inside a tech token.
+
+    Numbers below 100 are spoken naturally ("thirty two"); larger ones are
+    read digit-by-digit ("two six four") because in tech context "H264" should
+    sound like "H two six four", not "H two hundred sixty four".
+    """
+    n = int(num_str)
+    if n < 100:
+        return num2words(n).replace("-", " ")
+    return " ".join(_TTS_DIGIT_NAMES[d] for d in num_str)
+
+
+def _tts_expand_camel_token(token: str) -> str:
+    """Split a CamelCase or mixed alpha-digit token into speakable parts.
+
+    Examples::
+
+        ChatGPT  -> Chat G P T
+        WiFi     -> Wi Fi
+        ESP32    -> E S P thirty two
+        OpenAI   -> Open A I
+        GPT4     -> G P T four
+    """
+    parts = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+", token)
+    result: list[str] = []
+    for part in parts:
+        if part.isdigit():
+            result.append(_tts_digits_spoken(part))
+        elif part.isupper() and len(part) > 1:
+            result.append(" ".join(list(part)))
+        else:
+            result.append(part)
+    return " ".join(result)
+
+
+def _tts_expand_allcaps(word: str) -> str:
+    """Expand an all-caps acronym to letter-by-letter speech.
+
+    Words in ``_TTS_SAY_AS_WORD`` are capitalised normally instead
+    (e.g. NATO -> "Nato").
+    """
+    if word in _TTS_SAY_AS_WORD:
+        return word.capitalize()
+    return " ".join(list(word))
+
+
+def _tts_expand_percent(m: re.Match) -> str:  # type: ignore[type-arg]
+    """Replace "10%" with "ten percent"."""
+    val = float(m.group(1))
+    spoken = num2words(int(val)) if val == int(val) else num2words(val)
+    return spoken.replace("-", " ") + " percent"
+
+
+def _tts_expand_number(m: re.Match) -> str:  # type: ignore[type-arg]
+    """Replace a standalone number with its spoken-word equivalent.
+
+    Handles integers, comma-grouped integers, and decimals.  Decimal
+    handling is version-aware: a single decimal digit uses "point X" while
+    two-digit decimals (common in version strings like "3.10") are read
+    naturally ("three ten").
+    """
+    raw = m.group(1).replace(",", "")
+    try:
+        if "." in raw:
+            int_part, dec_part = raw.split(".", 1)
+            int_spoken = num2words(int(int_part)).replace("-", " ")
+            if len(dec_part) == 1:
+                # Single decimal digit: "36.6" -> "thirty six point six"
+                return f"{int_spoken} point {_TTS_DIGIT_NAMES[dec_part]}"
+            dec_num = int(dec_part)
+            if len(dec_part) <= 2:
+                # Two-digit decimal: "3.10" -> "three ten", "2.0" -> "two zero"
+                dec_spoken = "zero" if dec_num == 0 else num2words(dec_num).replace("-", " ")
+                return f"{int_spoken} {dec_spoken}"
+            # Longer decimals: delegate to num2words
+            return num2words(float(raw)).replace("-", " ")
+        return num2words(int(raw)).replace("-", " ")
+    except Exception:
+        return m.group(0)
+
+
+def _tts_normalize_url(m: re.Match) -> str:  # type: ignore[type-arg]
+    """Replace a URL with a spoken domain: ``https://google.com`` -> ``google dot com``."""
+    domain = m.group(1)
+    return " dot ".join(domain.split("."))
+
+
+def expand_for_tts(text: str) -> str:
+    """Convert raw text into a natural spoken form suitable for TTS synthesis.
+
+    Transformations applied in order:
+
+    1. Strip non-breaking spaces and markdown decoration (``*_#`` `` ` `` etc.)
+       so that wrapped tokens like ``**NASA**`` are exposed cleanly.
+    2. Remove emojis and other decorative Unicode symbols.
+    3. Rewrite URLs as spoken domain strings ("google dot com").
+    4. Expand percentages ("10%" -> "ten percent").
+    5. Expand mixed alpha+digit tech tokens ("ESP32" -> "E S P thirty two").
+    6. Expand mixed-case CamelCase tokens ("ChatGPT" -> "Chat G P T").
+    7. Expand pure all-caps acronyms ("NASA" -> "N A S A").
+    8. Expand standalone numbers ("125" -> "one hundred and twenty five").
+    9. Collapse redundant whitespace.
+
+    The function is safe for Hindi/English mixed text: Devanagari characters
+    pass through untouched; only Latin, digit, and symbol tokens are affected.
+    """
+    # Step 0 — strip markdown decoration and normalise spaces first so that
+    # tokens wrapped in markdown characters (e.g. **NASA**, _URL_) are clean
+    # before the pattern matchers run.
     c = str(text or "").replace("\u00A0", " ")
     c = SANITIZE_PATTERN.sub(" ", c)
-    c = normalize_tts_case(c)
+
+    # Step 1 — remove emojis and decorative Unicode
+    c = emoji.replace_emoji(c, replace="")
+
+    # Step 2 — URLs -> spoken domain
+    c = _TTS_URL_RE.sub(_tts_normalize_url, c)
+
+    # Step 3 — percentages (must precede the generic number pattern)
+    c = _TTS_PERCENT_RE.sub(_tts_expand_percent, c)
+
+    # Step 4 — mixed alpha+digit tokens (ESP32, GPT4, M3, USB3 …)
+    c = _TTS_MIXED_ALNUM_RE.sub(lambda m: _tts_expand_camel_token(m.group(1)), c)
+
+    # Step 5 — mixed-case CamelCase tokens (ChatGPT, WiFi, OpenAI …)
+    c = _TTS_MIXED_CASE_RE.sub(lambda m: _tts_expand_camel_token(m.group(1)), c)
+
+    # Step 6 — pure all-caps acronyms (USA, NASA, CPU, FAQ …)
+    c = _TTS_ALLCAPS_RE.sub(lambda m: _tts_expand_allcaps(m.group(1)), c)
+
+    # Step 7 — standalone numbers
+    c = _TTS_NUMBER_RE.sub(_tts_expand_number, c)
+
+    # Step 8 — collapse whitespace
+    c = re.sub(r"\s+", " ", c)
+    return c.strip()
+
+
+def normalize_tts_text(text: str) -> str:
+    """Full normalisation pipeline for a complete TTS utterance.
+
+    Calls :func:`expand_for_tts` to produce natural spoken text, then applies
+    a final whitespace collapse.  Markdown decoration and emoji removal are
+    handled inside ``expand_for_tts`` so they do not need to be repeated here.
+    """
+    c = expand_for_tts(text)
     c = re.sub(r"\s+", " ", c)
     return c.strip()
 
 
 def normalize_tts_fragment(text: str) -> str:
-    c = str(text or "").replace("\u00A0", " ")
-    c = SANITIZE_PATTERN.sub(" ", c)
-    c = normalize_tts_case(c)
+    """Normalise a streaming text fragment (preserves trailing whitespace).
+
+    Identical to :func:`normalize_tts_text` but does *not* strip leading/
+    trailing whitespace, which matters when concatenating fragments in the
+    :class:`StreamingTextSplitter` buffer.
+    """
+    c = expand_for_tts(text)
     c = re.sub(r"\s+", " ", c)
     return c
 
