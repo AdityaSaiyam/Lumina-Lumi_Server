@@ -21,7 +21,7 @@ ENGLISH_TTS_LANG = "a"
 HINDI_TTS_LANG = "h"
 ENGLISH_TTS_VOICE = "af_heart"
 HINDI_TTS_VOICE = "hf_alpha"
-DEFAULT_SPEED = 1.3
+DEFAULT_SPEED = 1.0
 
 SANITIZE_PATTERN = re.compile(r"[*#_`~>\[\](){}|\\^]")
 UPPERCASE_WORD_PATTERN = re.compile(r"\b[A-Z]{5,}\b")
