@@ -1086,9 +1086,9 @@ app = FastAPI(lifespan=lifespan)
 
 
 @app.get("/ping")
+@app.get("/ping")
 async def ping():
-    return JSONResponse(content={"status": "ok"}, status_code=200)
-
+    return {"status": "ok"}  # FastAPI auto-serializes dicts to JSON
 
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
