@@ -1087,7 +1087,7 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/ping")
 async def ping():
-    return 200
+    return JSONResponse(content={"status": "ok"}, status_code=200)
 
 
 @app.websocket("/ws")
