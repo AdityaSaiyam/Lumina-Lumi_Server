@@ -21,7 +21,7 @@ ENGLISH_TTS_LANG = "a"
 HINDI_TTS_LANG = "h"
 ENGLISH_TTS_VOICE = "af_heart"
 HINDI_TTS_VOICE = "hf_alpha"
-DEFAULT_SPEED = 1.0
+DEFAULT_SPEED = 1.3
 
 SANITIZE_PATTERN = re.compile(r"[*#_`~>\[\](){}|\\^]")
 UPPERCASE_WORD_PATTERN = re.compile(r"\b[A-Z]{5,}\b")
@@ -366,7 +366,7 @@ class StreamingTextSplitter:
 
         emitted = []
         while True:
-            boundary = self._find_boundary(self.buffer)
+            boundary = self._find_boundary(self.buffer, final=final)
             if boundary is not None:
                 candidate = normalize_tts_text(self.buffer[:boundary])
                 remainder = self.buffer[boundary:].lstrip()
@@ -407,20 +407,50 @@ class StreamingTextSplitter:
 
         return emitted
 
-    def _find_boundary(self, text):
+    def _find_boundary(self, text, final: bool = False):
+        """Return the index just past the first sentence-ending boundary in *text*.
+
+        Boundary characters are ``.  !  ?  ।`` only — colons and semicolons are
+        intentionally excluded so they do not cause mid-sentence splits.
+
+        A dot (or any boundary char) qualifies only when the character that
+        immediately follows it is either:
+
+        * whitespace — a clear sentence break (``"hello. World"``)
+        * the end of the buffer **and** ``final=True`` — the stream has ended
+
+        When a boundary char lands at the very end of the buffer during
+        streaming (``final=False``), we return ``None`` and wait for the next
+        chunk.  This prevents ``"hello."`` from being split off before we know
+        whether the next chunk starts with a space (new sentence) or a letter
+        (continuation like ``"hello.world"``).
+
+        A dot is also skipped when it sits between two digits (decimal point /
+        version number) to avoid splitting ``"v3.14"`` or ``"99.5 percent"``.
+        """
         if not text:
             return None
-        boundary_chars = ".!?।:;"
+        boundary_chars = ".!?।"
         for idx, ch in enumerate(text):
             if ch not in boundary_chars:
                 continue
-            if ch == "." and idx > 0 and idx + 1 < len(text):
+            # Skip decimal points: digit.digit (e.g. "3.14", "v2.0")
+            if ch == "." and 0 < idx < len(text) - 1:
                 if text[idx - 1].isdigit() and text[idx + 1].isdigit():
                     continue
+            # Consume any run of consecutive boundary chars ("?!" "..." etc.)
             end = idx + 1
             while end < len(text) and text[end] in boundary_chars:
                 end += 1
-            if end >= len(text) or text[end].isspace():
+            at_buffer_end = end >= len(text)
+            if at_buffer_end:
+                # Only treat end-of-buffer as a boundary when the stream is done.
+                if final:
+                    return end
+                # Otherwise wait: we don't yet know if the next chunk starts
+                # with a space (new sentence) or a letter (no real break).
+                return None
+            if text[end].isspace():
                 return end
         return None
 
