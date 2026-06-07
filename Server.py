@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 from fastapi.responses import JSONResponse
 import uvicorn
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from kaggle_secrets import UserSecretsClient
 from pyngrok import ngrok
@@ -1084,7 +1085,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 # ── ADD THIS ──────────────────────────────────────────────
-from fastapi.middleware.cors import CORSMiddleware
+
 
 app.add_middleware(
     CORSMiddleware,
