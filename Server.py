@@ -1260,8 +1260,7 @@ def main() -> asyncio.Task[None] | None:
         loop.run_until_complete(task)
     except ImportError:
         log.info(
-            "nest_asyncio not installed – returning Task for manual await.
-"
+            "nest_asyncio not installed – returning Task for manual await."
             "  In your notebook cell do:  await main()  OR  install nest_asyncio."
         )
 
