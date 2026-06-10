@@ -624,7 +624,7 @@ class PipelineSession:
                             "sentence_id": sentence_id,
                         })
 
-                        for seg_text, _is_complete in splitter.append(delta, final=False):
+                        for seg_text, _is_complete in list(splitter.append(delta, final=False)):
                             segment_id, tts_started = await self._dispatch_tts_segment(
                                 turn_seq, client_turn_id, sentence_id, segment_id, False, seg_text, tts_started, tts_futures
                             )
@@ -1033,40 +1033,75 @@ class PipelineSession:
         await self._finalize_turn(f"client:{reason}")
 
 
+import time as _time
+
+
+def _startup_step(label: str):
+    """Log a startup step with a timestamp prefix for easy timing."""
+    log.info("[STARTUP] %s", label)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     tunnel = None
+    _t0 = _time.perf_counter()
     try:
-        log.info("Loading Whisper large-v3-turbo on CUDA...")
+        # ── Model loading ────────────────────────────────────────────
+        _startup_step("Loading Whisper large-v3-turbo on CUDA...")
         load_stt_model(models)
-        log.info("Whisper ready ✓")
+        _startup_step("Whisper ready ✓")
 
-        log.info("Loading Kokoro TTS...")
+        _startup_step("Loading Kokoro TTS...")
         load_tts_models(models)
-        log.info("Kokoro ready ✓ voices preloaded english=%s hindi=%s", ENGLISH_TTS_VOICE, HINDI_TTS_VOICE)
+        _startup_step(
+            f"Kokoro ready ✓  english={ENGLISH_TTS_VOICE}  hindi={HINDI_TTS_VOICE}"
+        )
 
+        _startup_step("Loading Groq client...")
         load_groq_client(models)
-        log.info("Groq client ready ✓")
+        _startup_step("Groq client ready ✓")
 
+        _startup_step("Loading tools engine...")
         load_tools_engine(models)
-        log.info("Tools engine ready ✓")
+        _startup_step("Tools engine ready ✓")
 
+        _startup_step("Loading RTE model...")
         load_rte_model(models)
+        _startup_step("RTE model ready ✓")
 
+        # ── ngrok tunnel ─────────────────────────────────────────────
         try:
+            _startup_step("Connecting ngrok tunnel...")
             secrets = UserSecretsClient()
             ngrok_key = secrets.get_secret("NGROK_TOKEN")
             ngrok.set_auth_token(ngrok_key)
             tunnel = ngrok.connect(PORT)
             ws_url = tunnel.public_url.replace("http", "ws") + "/ws"
-            print(f"\n{'=' * 60}")
-            print(f"  WebSocket: {ws_url}")
+            elapsed = _time.perf_counter() - _t0
+            sep = "=" * 60
+            print(f"\n{sep}")
+            print(f"  ✅  Server ready in {elapsed:.1f}s")
+            print(f"  WebSocket : {ws_url}")
+            print(f"  REST ping : {tunnel.public_url}/ping")
+            print(f"{sep}\n")
         except Exception as e:
-            log.warning("ngrok error: %s", e)
+            log.warning("ngrok tunnel failed (server still reachable locally): %s", e)
+            elapsed = _time.perf_counter() - _t0
+            sep = "=" * 60
+            print(f"\n{sep}")
+            print(f"  ✅  Server ready in {elapsed:.1f}s  (no public tunnel)")
+            print(f"  Local WebSocket : ws://localhost:{PORT}/ws")
+            print(f"{sep}\n")
 
         yield
+
+    except Exception as startup_err:
+        # Surface startup failures clearly instead of silently exiting.
+        log.exception("[STARTUP] FAILED – server will not start: %s", startup_err)
+        raise
+
     finally:
-        log.info("Shutting down server resources...")
+        log.info("[SHUTDOWN] Shutting down server resources...")
         if tunnel is not None:
             with contextlib.suppress(Exception):
                 ngrok.disconnect(tunnel.public_url)
@@ -1077,15 +1112,13 @@ async def lifespan(_: FastAPI):
             ("tts", TTS_EXECUTOR),
             ("rte", RTE_EXECUTOR),
         ):
-            log.info("Stopping %s executor", name)
+            log.info("[SHUTDOWN] Stopping %s executor", name)
             executor.shutdown(wait=False, cancel_futures=True)
         models.clear()
-        log.info("Shutdown complete")
+        log.info("[SHUTDOWN] Complete")
 
 
 app = FastAPI(lifespan=lifespan)
-# ── ADD THIS ──────────────────────────────────────────────
-
 
 app.add_middleware(
     CORSMiddleware,
@@ -1094,7 +1127,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-# ─────────────────────────────────────────────────────────
 
 
 @app.get("/ping")
@@ -1105,13 +1137,20 @@ async def ping():
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
     await websocket.accept()
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     session = PipelineSession(websocket, loop)
     log.info("Client connected session=%s", session.session_id)
 
     try:
         while True:
-            msg = await websocket.receive()
+            try:
+                msg = await websocket.receive()
+            except RuntimeError as e:
+                # Starlette raises RuntimeError when receive() is called after a
+                # disconnect frame has already been processed.
+                # Treat it as a clean disconnect to avoid noisy tracebacks.
+                log.info("WS receive RuntimeError (treating as disconnect) session=%s: %s", session.session_id, e)
+                break
             if "bytes" in msg and msg["bytes"]:
                 await session.on_audio(msg["bytes"])
             elif "text" in msg and msg["text"]:
@@ -1188,14 +1227,50 @@ async def serve_async() -> None:
 
 
 def main() -> asyncio.Task[None] | None:
+    """Start the uvicorn server.
+
+    * Normal Python execution (no running loop): blocks until the server stops.
+    * Kaggle / Jupyter (IPython loop already running): creates a background
+      task AND keeps it alive with a forward-compatible await helper so the
+      cell does not return before the server is ready.
+
+    Returns the Task when running inside an existing loop, None otherwise.
+    """
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
+        # No running event loop – standard blocking start.
         asyncio.run(serve_async())
         return None
 
-    log.info("Detected running event loop; starting server as background task")
-    return loop.create_task(serve_async())
+    # --- Kaggle / Jupyter path ---
+    # An event loop is already running (IPython's).  We must NOT call
+    # asyncio.run() here (it would raise).  Instead create a Task and then
+    # await it so the cell blocks until the server exits.
+    log.info("Detected running event loop (Kaggle/Jupyter); scheduling server task")
+    task = loop.create_task(serve_async())
+
+    # In a Jupyter-style environment we need to explicitly await the task so
+    # the kernel does not return immediately and kill the ngrok tunnel.
+    # We do this by re-entering the loop via nest_asyncio if available, or by
+    # returning the task so the caller can await it.
+    try:
+        import nest_asyncio  # type: ignore
+        nest_asyncio.apply(loop)
+        loop.run_until_complete(task)
+    except ImportError:
+        log.info(
+            "nest_asyncio not installed – returning Task for manual await.
+"
+            "  In your notebook cell do:  await main()  OR  install nest_asyncio."
+        )
+
+    return task
+
+
+async def main_async() -> None:
+    """Async entry point – use this in notebooks: await main_async()"""
+    await serve_async()
 
 
 if __name__ == "__main__":
