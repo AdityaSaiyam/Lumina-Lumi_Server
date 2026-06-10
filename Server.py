@@ -624,9 +624,9 @@ class PipelineSession:
                             "sentence_id": sentence_id,
                         })
 
-                        for seg_text, _is_complete in list(splitter.append(delta, final=False)):
+                        for result in splitter.append(delta, final=False):
                             segment_id, tts_started = await self._dispatch_tts_segment(
-                                turn_seq, client_turn_id, sentence_id, segment_id, False, seg_text, tts_started, tts_futures
+                                turn_seq, client_turn_id, sentence_id, segment_id, False, result.text, tts_started, tts_futures
                             )
 
                     for tool_delta in get_field(delta_obj, "tool_calls", []) or []:
@@ -731,10 +731,10 @@ class PipelineSession:
                     log.debug("Continuing after streamed tool buffers finish_reason=%s", finish_reason)
 
             flushed_segments = splitter.append("", final=True)
-            for flush_index, (seg_text, _is_complete) in enumerate(flushed_segments):
+            for flush_index, result in enumerate(flushed_segments):
                 is_last = flush_index == len(flushed_segments) - 1
                 segment_id, tts_started = await self._dispatch_tts_segment(
-                    turn_seq, client_turn_id, sentence_id, segment_id, is_last, seg_text, tts_started, tts_futures
+                    turn_seq, client_turn_id, sentence_id, segment_id, is_last, result.text, tts_started, tts_futures
                 )
 
             if not emitted_any_token:
@@ -1260,7 +1260,8 @@ def main() -> asyncio.Task[None] | None:
         loop.run_until_complete(task)
     except ImportError:
         log.info(
-            "nest_asyncio not installed – returning Task for manual await."
+            "nest_asyncio not installed – returning Task for manual await.
+"
             "  In your notebook cell do:  await main()  OR  install nest_asyncio."
         )
 
