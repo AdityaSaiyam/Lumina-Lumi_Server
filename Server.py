@@ -41,6 +41,7 @@ from TTS.tts import (
     load_tts_models,
     make_tts_binary_frame,
     split_tts_language_chunks,
+    pause_pcm,
 )
 
 
@@ -482,6 +483,7 @@ class PipelineSession:
         segment_id: int,
         is_last_segment: bool,
         text: str,
+        pause: Any = None,
     ):
         try:
             self._send_json_ts({
@@ -519,6 +521,12 @@ class PipelineSession:
                     emitted_audio = True
                     frame = make_tts_binary_frame(sentence_id, segment_id, False, pcm)
                     self._send_bytes_ts(frame)
+
+            if pause is not None:
+                silence = pause_pcm(pause)
+                if silence:
+                    silence_frame = make_tts_binary_frame(sentence_id, segment_id, False, silence)
+                    self._send_bytes_ts(silence_frame)
 
             end_frame = make_tts_binary_frame(sentence_id, segment_id, is_last_segment, b"")
             self._send_bytes_ts(end_frame)
@@ -626,7 +634,7 @@ class PipelineSession:
 
                         for result in splitter.append(delta, final=False):
                             segment_id, tts_started = await self._dispatch_tts_segment(
-                                turn_seq, client_turn_id, sentence_id, segment_id, False, result.text, tts_started, tts_futures
+                                turn_seq, client_turn_id, sentence_id, segment_id, False, result.text, tts_started, tts_futures, result.pause
                             )
 
                     for tool_delta in get_field(delta_obj, "tool_calls", []) or []:
@@ -734,7 +742,7 @@ class PipelineSession:
             for flush_index, result in enumerate(flushed_segments):
                 is_last = flush_index == len(flushed_segments) - 1
                 segment_id, tts_started = await self._dispatch_tts_segment(
-                    turn_seq, client_turn_id, sentence_id, segment_id, is_last, result.text, tts_started, tts_futures
+                    turn_seq, client_turn_id, sentence_id, segment_id, is_last, result.text, tts_started, tts_futures, result.pause
                 )
 
             if not emitted_any_token:
@@ -782,6 +790,7 @@ class PipelineSession:
         seg_text: str,
         tts_started: bool,
         tts_futures: list,
+        pause: Any = None,
     ) -> tuple[int, bool]:
         seg_id = segment_id
         if not tts_started:
@@ -803,6 +812,7 @@ class PipelineSession:
             seg_id,
             is_last,
             seg_text,
+            pause,
         )
         tts_futures.append(fut)
         return segment_id + 1, tts_started
