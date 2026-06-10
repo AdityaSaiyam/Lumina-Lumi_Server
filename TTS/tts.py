@@ -1,7 +1,8 @@
 import logging
 import re
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 import emoji
@@ -14,43 +15,55 @@ from num2words import num2words
 log = logging.getLogger("pipeline")
 
 TTS_PIPELINES_KEY = "tts_pipelines"
-TTS_PIPELINE_KEY = "tts_pipeline"
+TTS_PIPELINE_KEY  = "tts_pipeline"
 
-TTS_SAMPLE_RATE = 24_000
-ENGLISH_TTS_LANG = "a"
-HINDI_TTS_LANG = "h"
-ENGLISH_TTS_VOICE = "af_heart"
-HINDI_TTS_VOICE = "hf_alpha"
-DEFAULT_SPEED = 1.1
+TTS_SAMPLE_RATE    = 24_000
+ENGLISH_TTS_LANG   = "a"
+HINDI_TTS_LANG     = "h"
+ENGLISH_TTS_VOICE  = "af_heart"
+HINDI_TTS_VOICE    = "hf_alpha"
+DEFAULT_SPEED      = 1.1
 
 # ---------------------------------------------------------------------------
-# Compile-time constants
+# Splitter tuning — single source of truth
 # ---------------------------------------------------------------------------
 
-# Characters stripped before any other processing (markdown / code noise)
-SANITIZE_PATTERN = re.compile(r"[*#_`~>\[\](){}|\\^]")
+SPLITTER_MIN_WORDS = 3   # hold a boundary segment unless it has at least this many words …
+SPLITTER_MAX_WORDS = 15  # … but force-split after this many words even without punctuation
 
-# Only capitalise runs of 5+ uppercase letters that are NOT already handled
-# by the acronym expander below.  Used by normalize_tts_case() only.
+# ---------------------------------------------------------------------------
+# Human-like pause durations (ms) injected as PCM silence after each segment.
+# These are added to whatever natural trailing silence Kokoro already produces.
+# ---------------------------------------------------------------------------
+
+class PauseKind(Enum):
+    NONE        = 0    # no added silence (mid-sentence hard split)
+    SHORT       = 1    # after semicolons, colons, em-dashes
+    MEDIUM      = 2    # after sentence-ending . or ।
+    LONG        = 3    # after ? or !  (speaker "lands" more)
+
+PAUSE_MS: dict[PauseKind, int] = {
+    PauseKind.NONE:   0,
+    PauseKind.SHORT:  80,
+    PauseKind.MEDIUM: 180,
+    PauseKind.LONG:   260,
+}
+
+# ---------------------------------------------------------------------------
+# Compile-time regex constants
+# ---------------------------------------------------------------------------
+
+SANITIZE_PATTERN      = re.compile(r"[*#_`~>\[\](){}|\\^]")
 UPPERCASE_WORD_PATTERN = re.compile(r"\b[A-Z]{5,}\b")
-
-# Per-word overrides: keep these exactly as-is instead of capitalising them.
 TTS_CASE_OVERRIDES: dict[str, str] = {"STELLA": "Stella"}
 
-# Script-detection helpers for language chunking
 DEVANAGARI_PATTERN = re.compile(r"[\u0900-\u097F]")
 LATIN_PATTERN      = re.compile(r"[A-Za-z]")
 TTS_TOKEN_PATTERN  = re.compile(r"[\u0900-\u097FA-Za-z0-9]+|[^\u0900-\u097FA-Za-z0-9]+")
 
-# ---------------------------------------------------------------------------
-# Acronym / expansion tables
-# ---------------------------------------------------------------------------
-
-# These all-caps strings are pronounced as a word, not spelled out letter by letter.
 _TTS_SAY_AS_WORD: frozenset[str] = frozenset({
     "NATO", "SCUBA", "RADAR", "LASER", "OPEC", "AIDS",
-    "UNICEF", "UNESCO", "ASAP", "AWOL", "CAPTCHA",
-    "OK",   # very common — say "okay", not "O K"
+    "UNICEF", "UNESCO", "ASAP", "AWOL", "CAPTCHA", "OK",
 })
 
 _TTS_DIGIT_NAMES: dict[str, str] = {
@@ -58,44 +71,33 @@ _TTS_DIGIT_NAMES: dict[str, str] = {
     "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
 }
 
-# ---------------------------------------------------------------------------
-# Regex patterns used inside expand_for_tts()
-# Applied in the strict order defined in that function — do not reorder.
-# ---------------------------------------------------------------------------
-
 _TTS_URL_RE = re.compile(
     r"https?://(?:www\.)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)+)(?:/[^\s]*)?"
 )
-
 _TTS_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-
-# Mixed alpha+digit tokens: ESP32, GPT4, M3, USB3, H2O …
 _TTS_MIXED_ALNUM_RE = re.compile(
     r"\b([A-Za-z]+[0-9][A-Za-z0-9]*|[A-Za-z0-9]*[0-9][A-Za-z]+)\b"
 )
-
-# CamelCase / mixed-case proper nouns: ChatGPT, WiFi, OpenAI, iPhone, eBay …
-# Intentionally conservative — requires at least one lowercase letter so that
-# plain ALL-CAPS words fall through to the acronym step instead.
 _TTS_MIXED_CASE_RE = re.compile(
     r"\b([A-Z][a-z]+(?:[A-Z][a-z]*)+[0-9]*|[a-z]+(?:[A-Z][a-zA-Z0-9]*)+)\b"
 )
-
-# Pure all-caps acronyms: USA, NASA, CPU, FAQ, AI, UK …
-# Minimum 2 chars.  Words in _TTS_SAY_AS_WORD are kept as words; everything
-# else gets letter-spelled.
-# IMPORTANT: this runs AFTER the camel-case step, so it will never re-process
-# text that was already expanded (expanded text contains lowercase letters /
-# spaces and therefore won't match \b[A-Z]{2,}\b).
 _TTS_ALLCAPS_RE = re.compile(r"\b([A-Z]{2,})\b")
-
-# Standalone numbers (integers and decimals).
-# Negative lookbehind/lookahead prevents matching numbers that are already
-# part of a mixed-alnum token (handled above) or a percentage (handled above).
-_TTS_NUMBER_RE = re.compile(
+_TTS_NUMBER_RE  = re.compile(
     r"(?<![a-zA-Z,])(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?![a-zA-Z%,])"
 )
 
+# Boundary characters that cause a split (NO commas).
+# Maps the triggering character to the pause kind it produces.
+_BOUNDARY_PAUSE: dict[str, PauseKind] = {
+    ".":  PauseKind.MEDIUM,
+    "।":  PauseKind.MEDIUM,
+    "?":  PauseKind.LONG,
+    "!":  PauseKind.LONG,
+    ";":  PauseKind.SHORT,
+    ":":  PauseKind.SHORT,
+    "—":  PauseKind.SHORT,   # em-dash
+    "–":  PauseKind.SHORT,   # en-dash used as pause
+}
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -114,6 +116,14 @@ class TextSegment:
     text: str
     is_complete: bool
     source: str = "stream"
+
+
+@dataclass(frozen=True)
+class SplitterResult:
+    """One emitted segment from StreamingTextSplitter."""
+    text: str                          # fully expanded, ready for Kokoro
+    is_sentence_end: bool              # True when split was at a punctuation boundary
+    pause: PauseKind = PauseKind.NONE  # silence to inject after playback
 
 
 # ---------------------------------------------------------------------------
@@ -167,21 +177,19 @@ def _dominant_tts_lang(text: str) -> str:
 def split_tts_language_chunks(text: str) -> list[TTSChunk]:
     """
     Split fully-normalised *text* into language-homogeneous TTSChunk objects.
-    Call this on text that has already passed through expand_for_tts() so that
-    the script-detection logic sees the final spoken form.
+    Expects text already passed through expand_for_tts().
     """
     if not text:
         return []
 
     dominant_lang  = _dominant_tts_lang(text)
-    runs: list[tuple[str, str]] = []
     current_lang   = dominant_lang
     current_parts: list[str] = []
+    runs: list[tuple[str, str]] = []
 
     for token in TTS_TOKEN_PATTERN.findall(text):
         token_lang = _tts_lang_for_token(token)
         if token_lang is None:
-            # Punctuation / whitespace — keep with current run
             current_parts.append(token)
             continue
         if current_parts and token_lang != current_lang:
@@ -195,14 +203,12 @@ def split_tts_language_chunks(text: str) -> list[TTSChunk]:
     if current_parts:
         runs.append(("".join(current_parts).strip(), current_lang))
 
-    # Absorb single-word minority-language islands into the previous run so we
-    # don't create a new Kokoro pipeline call for one foreign word.
+    # Absorb single-word minority-language islands into the previous run
     merged: list[tuple[str, str]] = []
     for run_text, run_lang in runs:
         if not run_text:
             continue
-        word_count = len(run_text.split())
-        if merged and word_count <= 1 and run_lang != dominant_lang:
+        if merged and len(run_text.split()) <= 1 and run_lang != dominant_lang:
             prev_text, prev_lang = merged[-1]
             merged[-1] = (f"{prev_text} {run_text}".strip(), prev_lang)
         else:
@@ -218,11 +224,10 @@ def split_tts_language_chunks(text: str) -> list[TTSChunk]:
 
 
 # ---------------------------------------------------------------------------
-# Case normalisation (used externally; not part of expand_for_tts pipeline)
+# Case normalisation (external helper)
 # ---------------------------------------------------------------------------
 
 def normalize_tts_case(text: str) -> str:
-    """Capitalise long ALL-CAPS words that escaped the acronym expander."""
     clean = str(text or "")
     if not clean:
         return ""
@@ -235,11 +240,10 @@ def normalize_tts_case(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Expansion helpers — each called exactly once per token type
+# Expansion helpers
 # ---------------------------------------------------------------------------
 
 def _tts_digits_spoken(num_str: str) -> str:
-    """Speak a digit string: small numbers as words, larger ones digit-by-digit."""
     n = int(num_str)
     if n < 100:
         return num2words(n).replace("-", " ")
@@ -247,19 +251,12 @@ def _tts_digits_spoken(num_str: str) -> str:
 
 
 def _tts_expand_camel_token(token: str) -> str:
-    """
-    Split a CamelCase or mixed-alnum token into speakable parts.
-    e.g.  "ChatGPT" → "Chat G P T"
-          "ESP32"   → "E S P thirty two"
-          "iPhone"  → "i Phone"
-    """
     parts = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+", token)
     result: list[str] = []
     for part in parts:
         if part.isdigit():
             result.append(_tts_digits_spoken(part))
         elif part.isupper() and len(part) > 1:
-            # Multi-char uppercase block inside a camel token → spell it out
             result.append(" ".join(part))
         else:
             result.append(part)
@@ -267,11 +264,6 @@ def _tts_expand_camel_token(token: str) -> str:
 
 
 def _tts_expand_allcaps(word: str) -> str:
-    """
-    Expand a pure all-caps word.
-    Words in _TTS_SAY_AS_WORD are returned title-cased (spoken as a word).
-    Everything else is letter-spelled: "CPU" → "C P U".
-    """
     if word in _TTS_SAY_AS_WORD:
         return word.capitalize()
     return " ".join(word)
@@ -290,14 +282,11 @@ def _tts_expand_number(m: re.Match) -> str:
             int_part, dec_part = raw.split(".", 1)
             int_spoken = num2words(int(int_part)).replace("-", " ")
             if len(dec_part) == 1:
-                # "36.6" → "thirty six point six"
                 return f"{int_spoken} point {_TTS_DIGIT_NAMES[dec_part]}"
             dec_num = int(dec_part)
             if len(dec_part) <= 2:
-                # "3.10" → "three ten",  "2.00" → "two zero"
                 dec_spoken = "zero" if dec_num == 0 else num2words(dec_num).replace("-", " ")
                 return f"{int_spoken} {dec_spoken}"
-            # Longer decimals — delegate to num2words
             return num2words(float(raw)).replace("-", " ")
         return num2words(int(raw)).replace("-", " ")
     except Exception:
@@ -305,8 +294,7 @@ def _tts_expand_number(m: re.Match) -> str:
 
 
 def _tts_normalize_url(m: re.Match) -> str:
-    domain = m.group(1)
-    return " dot ".join(domain.split("."))
+    return " dot ".join(m.group(1).split("."))
 
 
 # ---------------------------------------------------------------------------
@@ -316,45 +304,37 @@ def _tts_normalize_url(m: re.Match) -> str:
 def expand_for_tts(text: str) -> str:
     """
     Convert raw LLM output into a clean spoken-word string ready for Kokoro.
-
-    Rules
-    ─────
-    • Must only be called on complete words/sentences, never on a mid-word
-      streaming fragment.  The StreamingTextSplitter accumulates raw text and
-      calls this once per emitted segment.
-    • Steps are ordered carefully: each step's output must not accidentally
-      re-trigger a later step.  In particular, the allcaps step (6) runs after
-      camel expansion (4–5) so it never sees already-expanded text.
+    Must only be called on complete words/sentences — never on a mid-word
+    streaming fragment (see normalize_tts_fragment for why).
     """
     c = str(text or "").replace("\u00A0", " ")
 
-    # 0 — strip markdown / code-block decoration
+    # 0 — strip markdown / code decoration
     c = SANITIZE_PATTERN.sub(" ", c)
 
-    # 1 — remove emojis and other decorative Unicode
+    # 1 — remove emojis
     c = emoji.replace_emoji(c, replace="")
 
-    # 2 — URLs → spoken domain  ("https://example.com/x" → "example dot com")
+    # 2 — URLs → spoken domain
     c = _TTS_URL_RE.sub(_tts_normalize_url, c)
 
-    # 3 — percentages, before the generic number step
+    # 3 — percentages (before generic number step)
     c = _TTS_PERCENT_RE.sub(_tts_expand_percent, c)
 
     # 4 — mixed alpha+digit tokens (ESP32, GPT4, USB3 …)
     c = _TTS_MIXED_ALNUM_RE.sub(lambda m: _tts_expand_camel_token(m.group(1)), c)
 
-    # 5 — CamelCase / mixed-case tokens (ChatGPT, WiFi, OpenAI, iPhone …)
+    # 5 — CamelCase tokens (ChatGPT, WiFi, OpenAI, iPhone …)
     c = _TTS_MIXED_CASE_RE.sub(lambda m: _tts_expand_camel_token(m.group(1)), c)
 
     # 6 — pure all-caps acronyms (USA, CPU, AI, UK …)
-    #     Safe here: steps 4–5 already lowercased everything they touched,
-    #     so this regex only matches tokens that were ALL-CAPS in the original.
+    #     Safe: steps 4–5 already lowercased everything they touched.
     c = _TTS_ALLCAPS_RE.sub(lambda m: _tts_expand_allcaps(m.group(1)), c)
 
     # 7 — standalone numbers
     c = _TTS_NUMBER_RE.sub(_tts_expand_number, c)
 
-    # 8 — collapse any whitespace runs introduced above
+    # 8 — collapse whitespace
     c = re.sub(r"\s+", " ", c)
     return c.strip()
 
@@ -364,30 +344,20 @@ def expand_for_tts(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 def normalize_tts_text(text: str) -> str:
-    """
-    Full expansion + whitespace collapse.  Use on a complete sentence/segment
-    immediately before passing text to Kokoro.
-    """
-    return re.sub(r"\s+", expand_for_tts(text), " ").strip() if False else \
-           re.sub(r"\s+", " ", expand_for_tts(text)).strip()
+    """Full expansion + whitespace collapse. Use on a complete sentence/segment."""
+    return re.sub(r"\s+", " ", expand_for_tts(text)).strip()
 
 
 def normalize_tts_fragment(text: str) -> str:
     """
-    Minimal cleanup for a mid-stream LLM token being accumulated in the
-    splitter buffer.
+    Minimal cleanup for a mid-stream LLM token accumulated in the splitter buffer.
 
-    IMPORTANT — this intentionally does NOT call expand_for_tts().
-    Calling the full expander on fragments causes words that span multiple
-    tokens (e.g. "Chat" + "GPT" arriving separately) to be processed as two
-    independent tokens, producing garbled output like "Chat G P T" instead of
-    the correct "Chat G P T" that the camel expander would produce on the full
-    "ChatGPT" token.  Expansion happens once per complete emitted segment
-    inside StreamingTextSplitter.append().
+    Does NOT call expand_for_tts() — expansion only happens once per complete
+    emitted segment.  Calling the expander on fragments would mangle words that
+    arrive across multiple tokens (e.g. "Chat" + "GPT" → "Chat G P T" instead
+    of the correct camel-expansion of the full "ChatGPT").
     """
     c = str(text or "").replace("\u00A0", " ")
-    # Only strip the most disruptive markdown characters that could confuse
-    # the boundary detector; leave everything else for the full expander.
     c = re.sub(r"[*`]", "", c)
     c = re.sub(r"\s+", " ", c)
     return c
@@ -399,15 +369,30 @@ def normalize_tts_fragment(text: str) -> str:
 
 class StreamingTextSplitter:
     """
-    Accumulates raw LLM tokens and emits (text, is_sentence_boundary) tuples
-    whenever a complete, speakable segment is ready.
+    Accumulates raw LLM tokens and emits SplitterResult objects whenever a
+    complete, speakable segment is ready.
+
+    Splitting rules
+    ───────────────
+    • Split on sentence-ending punctuation: . ! ? ; : — – ।
+    • Commas do NOT cause a split — they stay inside the segment and Kokoro
+      handles the natural rhythmic pause itself.
+    • Max segment length: SPLITTER_MAX_WORDS (hard cap, split even mid-sentence).
+    • Min segment length: SPLITTER_MIN_WORDS — if a boundary segment is shorter,
+      absorb it into the next one UNLESS the buffer itself is small or final=True,
+      in which case emit it anyway (never suppress the last words of a response).
+    • Each emitted segment carries a PauseKind so the playback thread can inject
+      the right amount of silence after the audio plays out.
 
     The buffer holds RAW text.  expand_for_tts() is called exactly once per
-    emitted segment (inside normalize_tts_text), ensuring that multi-token
-    words are always expanded in their complete form.
+    emitted segment so multi-token words are always expanded in full context.
     """
 
-    def __init__(self, min_words: int = 3, max_words: int = 35):
+    def __init__(
+        self,
+        min_words: int = SPLITTER_MIN_WORDS,
+        max_words: int = SPLITTER_MAX_WORDS,
+    ):
         self.min_words = max(1, int(min_words))
         self.max_words = max(self.min_words, int(max_words))
         self.buffer    = ""   # raw accumulated text — NOT pre-expanded
@@ -415,126 +400,190 @@ class StreamingTextSplitter:
     def reset(self) -> None:
         self.buffer = ""
 
-    def append(self, text: str, final: bool = False) -> list[tuple[str, bool]]:
+    def append(self, text: str, final: bool = False) -> list[SplitterResult]:
         """
-        Feed the next streaming token.  Returns a (possibly empty) list of
-        (expanded_text, is_sentence_end) pairs ready for TTS synthesis.
+        Feed the next streaming token.
 
         Parameters
         ----------
         text  : raw LLM token (may be a partial word)
-        final : True on the very last call for a turn; flushes the buffer
+        final : True on the very last call for a turn — flushes everything left
+
+        Returns a (possibly empty) list of SplitterResult ready for synthesis.
         """
-        # Accumulate with only minimal fragment cleanup — NO full expansion.
         frag = normalize_tts_fragment(text)
         if frag:
             self.buffer += frag
 
-        emitted: list[tuple[str, bool]] = []
+        emitted: list[SplitterResult] = []
 
-        # --- sentence-boundary flush loop ---
+        # ── boundary-driven flush loop ────────────────────────────────────
         while True:
-            boundary = self._find_boundary(self.buffer, final=final)
-            if boundary is not None:
-                raw_segment = self.buffer[:boundary]
-                remainder   = self.buffer[boundary:].lstrip()
+            hit = self._find_boundary(self.buffer, final=final)
+            if hit is not None:
+                end_offset, pause_kind = hit
+                raw_segment = self.buffer[:end_offset]
+                remainder   = self.buffer[end_offset:].lstrip()
+                candidate   = normalize_tts_text(raw_segment)
 
-                # Expand the complete raw segment once
-                candidate = normalize_tts_text(raw_segment)
+                wc = len(candidate.split()) if candidate else 0
 
-                # Hold back very short sentences unless we're forced or done
+                # Segment is too short — hold it unless forced or buffer is small
                 if (
                     candidate
-                    and self._wc(candidate) < self.min_words
+                    and wc < self.min_words
                     and not final
-                    and self._wc(self.buffer) <= self.max_words
+                    and self._raw_wc(self.buffer) > self.min_words
                 ):
+                    # Don't split here; wait for more text to arrive
                     break
 
                 self.buffer = remainder
                 if candidate:
-                    emitted.append((candidate, True))
+                    emitted.append(SplitterResult(
+                        text=candidate,
+                        is_sentence_end=True,
+                        pause=pause_kind,
+                    ))
                 continue
 
-            # --- hard word-count split when no boundary found ---
-            if self._wc(self.buffer) > self.max_words:
-                head, tail = self._split(self.buffer)
+            # ── hard word-count cap (no punctuation boundary found) ───────
+            if self._raw_wc(self.buffer) > self.max_words:
+                head, tail = self._hard_split(self.buffer)
                 self.buffer = tail
                 if head:
-                    emitted.append((head, False))
+                    emitted.append(SplitterResult(
+                        text=head,
+                        is_sentence_end=False,
+                        pause=PauseKind.NONE,
+                    ))
                 continue
 
             break
 
-        # --- final flush ---
+        # ── final flush — emit whatever remains ───────────────────────────
         if final:
             while self.buffer:
-                if self._wc(self.buffer) > self.max_words:
-                    head, tail = self._split(self.buffer)
+                if self._raw_wc(self.buffer) > self.max_words:
+                    head, tail = self._hard_split(self.buffer)
                     is_last    = not tail
+                    self.buffer = tail
+                    if head:
+                        emitted.append(SplitterResult(
+                            text=head,
+                            is_sentence_end=is_last,
+                            pause=PauseKind.MEDIUM if is_last else PauseKind.NONE,
+                        ))
                 else:
-                    head    = normalize_tts_text(self.buffer)
-                    tail    = ""
-                    is_last = True
-                self.buffer = tail
-                if head:
-                    emitted.append((head, is_last))
-                else:
+                    head = normalize_tts_text(self.buffer)
+                    self.buffer = ""
+                    if head:
+                        emitted.append(SplitterResult(
+                            text=head,
+                            is_sentence_end=True,
+                            pause=PauseKind.NONE,  # last segment — no trailing silence needed
+                        ))
                     break
 
         return emitted
 
-    # ------------------------------------------------------------------
-    # Private helpers — operate on RAW buffer text
-    # ------------------------------------------------------------------
+    # ──────────────────────────────────────────────────────────────────────
+    # Private helpers
+    # ──────────────────────────────────────────────────────────────────────
 
-    def _find_boundary(self, text: str, final: bool = False) -> int | None:
+    def _find_boundary(
+        self, text: str, final: bool = False
+    ) -> tuple[int, PauseKind] | None:
         """
-        Return the byte offset just after the first sentence boundary, or None.
+        Scan *text* for the first valid split boundary.
 
-        A boundary is a run of .!?। followed by whitespace (or end-of-buffer
-        when final=True).  Decimal points inside numbers are skipped.
+        Returns (offset_after_boundary, PauseKind) or None.
+
+        A boundary is one of the chars in _BOUNDARY_PAUSE followed by either:
+          • whitespace (mid-buffer: clear sentence break), or
+          • end-of-buffer and final=True.
+
+        Decimal points that sit between two digits are skipped (e.g. "3.14").
+        Commas are deliberately not in _BOUNDARY_PAUSE — they are not split
+        points; Kokoro handles comma phrasing naturally.
         """
         if not text:
             return None
-        boundary_chars = ".!?।"
-        for idx, ch in enumerate(text):
-            if ch not in boundary_chars:
+
+        i = 0
+        while i < len(text):
+            ch = text[i]
+
+            if ch not in _BOUNDARY_PAUSE:
+                i += 1
                 continue
-            # Skip decimal points between digits ("3.14", "v2.0")
-            if ch == "." and 0 < idx < len(text) - 1:
-                if text[idx - 1].isdigit() and text[idx + 1].isdigit():
+
+            # Special case: skip decimal points embedded in numbers
+            if ch == "." and 0 < i < len(text) - 1:
+                if text[i - 1].isdigit() and text[i + 1].isdigit():
+                    i += 1
                     continue
-            # Consume a run of consecutive boundary chars ("?!", "…")
-            end = idx + 1
-            while end < len(text) and text[end] in boundary_chars:
+
+            # Determine the pause kind from the first boundary char
+            pause_kind = _BOUNDARY_PAUSE[ch]
+
+            # Consume a run of consecutive boundary chars ("?!", "...", "—-")
+            end = i + 1
+            while end < len(text) and text[end] in _BOUNDARY_PAUSE:
+                # Upgrade pause kind if a stronger punctuation follows
+                follow_pause = _BOUNDARY_PAUSE.get(text[end], PauseKind.NONE)
+                if follow_pause.value > pause_kind.value:
+                    pause_kind = follow_pause
                 end += 1
+
             if end >= len(text):
-                return end if final else None
+                # Boundary is at the very end of the buffer
+                return (end, pause_kind) if final else None
+
             if text[end].isspace():
-                return end
+                return end, pause_kind
+
+            # Boundary char not followed by whitespace (e.g. "e.g." mid-word)
+            i = end
+            continue
+
         return None
 
-    def _split(self, text: str) -> tuple[str, str]:
+    def _hard_split(self, text: str) -> tuple[str, str]:
         """
-        Hard-split raw text at max_words by expanding once and re-splitting.
-        Returns (head_expanded, tail_raw).
+        Force-split at max_words on word boundaries.
+        Returns (head_expanded, tail_raw_words).
+        The tail is returned as plain words (already expanded) so it can be
+        re-joined into the buffer without double-expansion risk.
         """
         expanded = normalize_tts_text(text)
         words    = expanded.split()
         if len(words) <= self.max_words:
             return expanded, ""
-        return " ".join(words[: self.max_words]), " ".join(words[self.max_words :])
+        head = " ".join(words[: self.max_words])
+        tail = " ".join(words[self.max_words :])
+        return head, tail
 
-    def _wc(self, text: str) -> int:
-        """Word count of the expanded form of *text*."""
-        expanded = normalize_tts_text(text)
-        return len(expanded.split()) if expanded else 0
+    def _raw_wc(self, text: str) -> int:
+        """Approximate word count from raw buffer (fast, no expansion)."""
+        return len(text.split()) if text.strip() else 0
 
 
 # ---------------------------------------------------------------------------
 # PCM helpers
 # ---------------------------------------------------------------------------
+
+def silence_pcm(duration_ms: int, sample_rate: int = TTS_SAMPLE_RATE) -> bytes:
+    """Generate *duration_ms* milliseconds of int16 silence."""
+    n = int(sample_rate * duration_ms / 1000)
+    return b"\x00\x00" * n
+
+
+def pause_pcm(pause_kind: PauseKind) -> bytes:
+    """Return the correct silence PCM for a given PauseKind."""
+    ms = PAUSE_MS.get(pause_kind, 0)
+    return silence_pcm(ms) if ms > 0 else b""
+
 
 def float_to_pcm(audio: Any) -> bytes:
     if isinstance(audio, torch.Tensor):
