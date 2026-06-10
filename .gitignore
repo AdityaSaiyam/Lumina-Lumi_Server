@@ -51,3 +51,5 @@ dist/
 update_wakeword.py
 plan.md
 Wakeword.py
+MODELS/Hey-Aira_en_linux_v4_0_0/Aira.ppn
+MODELS/Hey-Aira_en_linux_v4_0_0/LICENSE.txt
