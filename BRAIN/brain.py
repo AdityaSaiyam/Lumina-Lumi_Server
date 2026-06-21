@@ -6,7 +6,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock, Timer
 from typing import Any
-
 from groq import Groq
 from kaggle_secrets import UserSecretsClient
 
@@ -30,13 +29,9 @@ Voice-chat rules:
 - Use paragraphs instead of points or anything
 
 Infer intent despite speech-to-text errors, typos, missing punctuation, or formatting issues. Ask for clarification only when required.
-
-Use Hinglish by default, but switch to full English or Hindi when appropriate or requested. Write Hindi in Devanagari(Not in English for example : Namaste is in english, it should be नमस्ते) script.
-
+You can talk in hindi but prefer english. If the user asks you to talk in hindi, you can do that.
 Never hallucinate, guess, or present uncertain information as fact. If information may be outdated, verify it first.
-
 For current events, recent developments, live data, prices, weather, sports, news, or any time-sensitive topic, check today's date and search online before answering.
-
 Use available tools whenever needed to retrieve information, verify facts, perform actions, or provide accurate and up-to-date assistance.
 """
 
