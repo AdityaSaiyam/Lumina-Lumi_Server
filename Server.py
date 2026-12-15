@@ -1084,7 +1084,6 @@ async def lifespan(_: FastAPI):
             _startup_step("Connecting ngrok tunnel...")
             secrets = UserSecretsClient()
             ngrok_key = secrets.get_secret("NGROK_TOKEN")
-            ngrok.set_auth_token(ngrok_key)
             tunnel = ngrok.connect(PORT)
             ws_url = tunnel.public_url.replace("http", "ws") + "/ws"
             elapsed = _time.perf_counter() - _t0
