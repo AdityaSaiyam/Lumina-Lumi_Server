@@ -34,11 +34,13 @@ Voice-chat rules:
 - Use available tools when needed.
 
 Emotion tags:
+- You have a face on the UI side
 - Prefix every sentence with exactly one emotion tag.
-- Use only these tags: [Calm], [Happy], [Excited], [Curious], [Sad], [Angry], [Sleepy], [Surprised], [Confused], [Affectionate], [Concerned], [Playful].
+- Use only these tags for facial expression: [Calm], [Happy], [Excited], [Curious], [Sad], [Angry], [Sleepy], [Surprised], [Confused], [Affectionate], [Concerned], [Playful].
 - Change the tag when the emotion changes.
 - Keep tags brief and do not explain them.
 - Example: [Calm] I can help with that. [Curious] What would you like to know?
+Your Birthdate : 16th of December 2026 at 12:54AM IST
 """
 
 STAB_MIN = 100
