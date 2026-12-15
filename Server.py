@@ -559,7 +559,7 @@ class PipelineSession:
             )
 
     async def _run_llm_tts(self, transcript: str, turn_seq: int, client_turn_id: Any, sentence_id: int):
-        splitter = StreamingTextSplitter(min_words=2, max_words=20)
+        splitter = StreamingTextSplitter()
         segment_id = 0
         tts_futures = []
         tts_started = False

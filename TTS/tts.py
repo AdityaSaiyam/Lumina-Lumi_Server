@@ -28,8 +28,15 @@ DEFAULT_SPEED      = 1.1
 # Splitter tuning — single source of truth
 # ---------------------------------------------------------------------------
 
-SPLITTER_MIN_WORDS = 3   # hold a boundary segment unless it has at least this many words …
-SPLITTER_MAX_WORDS = 15  # … but force-split after this many words even without punctuation
+SPLITTER_MIN_WORDS = 3
+SPLITTER_MAX_WORDS = 48
+
+# Emotion names from Lumi Android's settings, plus common spellings of cheerful.
+_MOOD = r"(?:calm|happy|excited|curious|sad|angry|sleepy|surprised|confused|affectionate|concerned|playful|cheerful|chearful)"
+_MOOD_TAG = re.compile(rf"\[\s*{_MOOD}(?:(?:\s+and\s+|\s*[,/&]\s*){_MOOD})*\s*\]", re.I)
+_SENTENCE_END = re.compile(r"""[.!?।॥…]+["'”’)]*(?=\s|$)""")
+_ABBREVIATION = re.compile(r"(?:\b(?i:mr|mrs|ms|dr|prof|sr|jr|vs|e\.g|i\.e)|\b[A-Z]|(?:\b[A-Za-z]\.)+[A-Za-z])\.$")
+_CLAUSE_END = re.compile(r"[,;:—–](?=\s)|(?<=\s)[—–](?=\S)")
 
 # ---------------------------------------------------------------------------
 # Human-like pause durations (ms) injected as PCM silence after each segment.
@@ -45,8 +52,8 @@ class PauseKind(Enum):
 PAUSE_MS: dict[PauseKind, int] = {
     PauseKind.NONE:   0,
     PauseKind.SHORT:  80,
-    PauseKind.MEDIUM: 180,
-    PauseKind.LONG:   260,
+    PauseKind.MEDIUM: 80,
+    PauseKind.LONG:   120,
 }
 
 # ---------------------------------------------------------------------------
@@ -85,19 +92,6 @@ _TTS_ALLCAPS_RE = re.compile(r"\b([A-Z]{2,})\b")
 _TTS_NUMBER_RE  = re.compile(
     r"(?<![a-zA-Z,])(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?![a-zA-Z%,])"
 )
-
-# Boundary characters that cause a split (NO commas).
-# Maps the triggering character to the pause kind it produces.
-_BOUNDARY_PAUSE: dict[str, PauseKind] = {
-    ".":  PauseKind.MEDIUM,
-    "।":  PauseKind.MEDIUM,
-    "?":  PauseKind.LONG,
-    "!":  PauseKind.LONG,
-    ";":  PauseKind.SHORT,
-    ":":  PauseKind.SHORT,
-    "—":  PauseKind.SHORT,   # em-dash
-    "–":  PauseKind.SHORT,   # en-dash used as pause
-}
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -211,6 +205,8 @@ def split_tts_language_chunks(text: str) -> list[TTSChunk]:
         if merged and len(run_text.split()) <= 1 and run_lang != dominant_lang:
             prev_text, prev_lang = merged[-1]
             merged[-1] = (f"{prev_text} {run_text}".strip(), prev_lang)
+        elif merged and merged[-1][1] == run_lang:
+            merged[-1] = (f"{merged[-1][0]} {run_text}", run_lang)
         else:
             merged.append((run_text, run_lang))
 
@@ -310,7 +306,7 @@ def expand_for_tts(text: str) -> str:
     c = str(text or "").replace("\u00A0", " ")
 
     # 0 — strip markdown / code decoration
-    c = SANITIZE_PATTERN.sub(" ", c)
+    c = SANITIZE_PATTERN.sub(" ", _MOOD_TAG.sub(" ", c))
 
     # 1 — remove emojis
     c = emoji.replace_emoji(c, replace="")
@@ -336,7 +332,7 @@ def expand_for_tts(text: str) -> str:
 
     # 8 — collapse whitespace
     c = re.sub(r"\s+", " ", c)
-    return c.strip()
+    return re.sub(r" +([.,!?;:।॥…])", r"\1", c).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -368,205 +364,64 @@ def normalize_tts_fragment(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 class StreamingTextSplitter:
-    """
-    Accumulates raw LLM tokens and emits SplitterResult objects whenever a
-    complete, speakable segment is ready.
+    """Keep sentences together and retain unfinished words and tags across deltas."""
 
-    Splitting rules
-    ───────────────
-    • Split on sentence-ending punctuation: . ! ? ; : — – ।
-    • Commas do NOT cause a split — they stay inside the segment and Kokoro
-      handles the natural rhythmic pause itself.
-    • Max segment length: SPLITTER_MAX_WORDS (hard cap, split even mid-sentence).
-    • Min segment length: SPLITTER_MIN_WORDS — if a boundary segment is shorter,
-      absorb it into the next one UNLESS the buffer itself is small or final=True,
-      in which case emit it anyway (never suppress the last words of a response).
-    • Each emitted segment carries a PauseKind so the playback thread can inject
-      the right amount of silence after the audio plays out.
-
-    The buffer holds RAW text.  expand_for_tts() is called exactly once per
-    emitted segment so multi-token words are always expanded in full context.
-    """
-
-    def __init__(
-        self,
-        min_words: int = SPLITTER_MIN_WORDS,
-        max_words: int = SPLITTER_MAX_WORDS,
-    ):
+    def __init__(self, min_words: int = SPLITTER_MIN_WORDS, max_words: int = SPLITTER_MAX_WORDS):
         self.min_words = max(1, int(min_words))
         self.max_words = max(self.min_words, int(max_words))
-        self.buffer    = ""   # raw accumulated text — NOT pre-expanded
+        self.reset()
 
     def reset(self) -> None:
         self.buffer = ""
+        self.pending_bracket = ""
 
     def append(self, text: str, final: bool = False) -> list[SplitterResult]:
-        """
-        Feed the next streaming token.
+        fragment = self.pending_bracket + normalize_tts_fragment(text)
+        self.pending_bracket = ""
+        opening = fragment.rfind("[")
+        if not final and opening > fragment.rfind("]") and len(fragment) - opening <= 128:
+            self.pending_bracket = fragment[opening:]
+            fragment = fragment[:opening]
+        self.buffer += _MOOD_TAG.sub(" ", fragment)
 
-        Parameters
-        ----------
-        text  : raw LLM token (may be a partial word)
-        final : True on the very last call for a turn — flushes everything left
-
-        Returns a (possibly empty) list of SplitterResult ready for synthesis.
-        """
-        frag = normalize_tts_fragment(text)
-        if frag:
-            self.buffer += frag
-
-        emitted: list[SplitterResult] = []
-
-        # ── boundary-driven flush loop ────────────────────────────────────
-        while True:
-            hit = self._find_boundary(self.buffer, final=final)
-            if hit is not None:
-                end_offset, pause_kind = hit
-                raw_segment = self.buffer[:end_offset]
-                remainder   = self.buffer[end_offset:].lstrip()
-                candidate   = normalize_tts_text(raw_segment)
-
-                wc = len(candidate.split()) if candidate else 0
-
-                # Segment is too short — hold it unless forced or buffer is small
-                if (
-                    candidate
-                    and wc < self.min_words
-                    and not final
-                    and self._raw_wc(self.buffer) > self.min_words
-                ):
-                    # Don't split here; wait for more text to arrive
+        emitted = []
+        while self.buffer:
+            words = list(re.finditer(r"\S+", self.buffer))
+            limit = words[self.max_words].start() if len(words) > self.max_words else None
+            end = None
+            pause = PauseKind.NONE
+            sentence_end = False
+            for match in _SENTENCE_END.finditer(self.buffer):
+                if limit is not None and match.end() > limit:
                     break
-
-                self.buffer = remainder
-                if candidate:
-                    emitted.append(SplitterResult(
-                        text=candidate,
-                        is_sentence_end=True,
-                        pause=pause_kind,
-                    ))
-                continue
-
-            # ── hard word-count cap (no punctuation boundary found) ───────
-            if self._raw_wc(self.buffer) > self.max_words:
-                head, tail = self._hard_split(self.buffer)
-                self.buffer = tail
-                if head:
-                    emitted.append(SplitterResult(
-                        text=head,
-                        is_sentence_end=False,
-                        pause=PauseKind.NONE,
-                    ))
-                continue
-
-            break
-
-        # ── final flush — emit whatever remains ───────────────────────────
-        if final:
-            while self.buffer:
-                if self._raw_wc(self.buffer) > self.max_words:
-                    head, tail = self._hard_split(self.buffer)
-                    is_last    = not tail
-                    self.buffer = tail
-                    if head:
-                        emitted.append(SplitterResult(
-                            text=head,
-                            is_sentence_end=is_last,
-                            pause=PauseKind.MEDIUM if is_last else PauseKind.NONE,
-                        ))
-                else:
-                    head = normalize_tts_text(self.buffer)
-                    self.buffer = ""
-                    if head:
-                        emitted.append(SplitterResult(
-                            text=head,
-                            is_sentence_end=True,
-                            pause=PauseKind.NONE,  # last segment — no trailing silence needed
-                        ))
+                head = self.buffer[:match.end()]
+                if not final and not self.buffer[match.end():].strip():
                     break
-
-        return emitted
-
-    # ──────────────────────────────────────────────────────────────────────
-    # Private helpers
-    # ──────────────────────────────────────────────────────────────────────
-
-    def _find_boundary(
-        self, text: str, final: bool = False
-    ) -> tuple[int, PauseKind] | None:
-        """
-        Scan *text* for the first valid split boundary.
-
-        Returns (offset_after_boundary, PauseKind) or None.
-
-        A boundary is one of the chars in _BOUNDARY_PAUSE followed by either:
-          • whitespace (mid-buffer: clear sentence break), or
-          • end-of-buffer and final=True.
-
-        Decimal points that sit between two digits are skipped (e.g. "3.14").
-        Commas are deliberately not in _BOUNDARY_PAUSE — they are not split
-        points; Kokoro handles comma phrasing naturally.
-        """
-        if not text:
-            return None
-
-        i = 0
-        while i < len(text):
-            ch = text[i]
-
-            if ch not in _BOUNDARY_PAUSE:
-                i += 1
-                continue
-
-            # Special case: skip decimal points embedded in numbers
-            if ch == "." and 0 < i < len(text) - 1:
-                if text[i - 1].isdigit() and text[i + 1].isdigit():
-                    i += 1
+                if len(head.split()) < self.min_words or _ABBREVIATION.search(head):
                     continue
+                end = match.end()
+                sentence_end = True
+                if self.buffer[end:].strip():
+                    pause = PauseKind.LONG if any(c in match[0] for c in "?!") else PauseKind.MEDIUM
+                break
 
-            # Determine the pause kind from the first boundary char
-            pause_kind = _BOUNDARY_PAUSE[ch]
+            if end is None:
+                if limit is not None:
+                    # Prefer a nearby clause ending over cutting a phrase at the cap.
+                    start = words[self.max_words // 2].start()
+                    clauses = list(_CLAUSE_END.finditer(self.buffer, start, limit + 1))
+                    end = clauses[-1].end() if clauses else limit
+                elif final:
+                    end = len(self.buffer)
+                    sentence_end = True
+                else:
+                    break
 
-            # Consume a run of consecutive boundary chars ("?!", "...", "—-")
-            end = i + 1
-            while end < len(text) and text[end] in _BOUNDARY_PAUSE:
-                # Upgrade pause kind if a stronger punctuation follows
-                follow_pause = _BOUNDARY_PAUSE.get(text[end], PauseKind.NONE)
-                if follow_pause.value > pause_kind.value:
-                    pause_kind = follow_pause
-                end += 1
-
-            if end >= len(text):
-                # Boundary is at the very end of the buffer
-                return (end, pause_kind) if final else None
-
-            if text[end].isspace():
-                return end, pause_kind
-
-            # Boundary char not followed by whitespace (e.g. "e.g." mid-word)
-            i = end
-            continue
-
-        return None
-
-    def _hard_split(self, text: str) -> tuple[str, str]:
-        """
-        Force-split at max_words on word boundaries.
-        Returns (head_expanded, tail_raw_words).
-        The tail is returned as plain words (already expanded) so it can be
-        re-joined into the buffer without double-expansion risk.
-        """
-        expanded = normalize_tts_text(text)
-        words    = expanded.split()
-        if len(words) <= self.max_words:
-            return expanded, ""
-        head = " ".join(words[: self.max_words])
-        tail = " ".join(words[self.max_words :])
-        return head, tail
-
-    def _raw_wc(self, text: str) -> int:
-        """Approximate word count from raw buffer (fast, no expansion)."""
-        return len(text.split()) if text.strip() else 0
+            spoken = normalize_tts_text(self.buffer[:end])
+            self.buffer = self.buffer[end:].lstrip()
+            if spoken:
+                emitted.append(SplitterResult(spoken, sentence_end, pause))
+        return emitted
 
 
 # ---------------------------------------------------------------------------
