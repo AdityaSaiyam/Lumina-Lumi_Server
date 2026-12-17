@@ -632,17 +632,11 @@ class ToolsEngine:
     def llm_tools(self, query: str | None = None, include_names: set[str] | None = None) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = [SEARCH_TOOLS_SCHEMA]
         seen = {"search_tools"}
-        for name in include_names or set():
+        for name in ("search", *sorted(include_names or ())):
             schema = self.tool_schema(name)
             if schema and name not in seen:
                 tools.append(schema)
                 seen.add(name)
-        if query:
-            for schema in self.prefetch(query):
-                name = schema["function"]["name"]
-                if name not in seen:
-                    tools.append(schema)
-                    seen.add(name)
         return tools
 
     def discovered_names_from_result(self, result: dict[str, Any]) -> set[str]:

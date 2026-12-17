@@ -19,6 +19,14 @@ class SpeechPhrasingTests(unittest.TestCase):
             self.assertEqual([r.text for r in stream(fragments)], expected)
         self.assertEqual(stream(list("[Calm][Curious]")), [])
 
+    def test_client_segments_keep_tags_and_digits_while_speech_reads_years(self):
+        reply = " [Calm] It is 2026.  [Happy] ChatGPT reports 2,026 items at 5.05%. "
+        results = stream(list(reply))
+        self.assertEqual("".join(r.source_text for r in results), reply)
+        self.assertEqual([r.text for r in results], [
+            "It is twenty twenty six.", "ChatGPT reports 2,026 items at 5.05%.",
+        ])
+
     def test_short_greeting_and_title_stay_with_sentence(self):
         reply = 'Hi! Dr. Rao said, “Take a breath.” Then we continued.'
         results = stream(list(reply))

@@ -34,6 +34,7 @@ from TTS.tts import (
     ENGLISH_TTS_VOICE,
     HINDI_TTS_VOICE,
     StreamingTextSplitter,
+    SplitterResult,
     TTS_PIPELINES_KEY,
     float_to_pcm,
     load_tts_models,
@@ -480,8 +481,7 @@ class PipelineSession:
         sentence_id: int,
         segment_id: int,
         is_last_segment: bool,
-        text: str,
-        pause: Any = None,
+        segment: SplitterResult,
     ):
         try:
             self._send_json_ts({
@@ -492,9 +492,9 @@ class PipelineSession:
                 "segment_id": segment_id,
                 "segment_order": segment_id,
                 "is_last": is_last_segment,
-                "text": text,
+                "text": segment.source_text,
             })
-            chunks = split_tts_language_chunks(text)
+            chunks = split_tts_language_chunks(segment.text)
             pipelines = models.get(TTS_PIPELINES_KEY, {})
             emitted_audio = False
 
@@ -520,8 +520,8 @@ class PipelineSession:
                     frame = make_tts_binary_frame(sentence_id, segment_id, False, pcm)
                     self._send_bytes_ts(frame)
 
-            if pause is not None:
-                silence = pause_pcm(pause)
+            if segment.pause is not None:
+                silence = pause_pcm(segment.pause)
                 if silence:
                     silence_frame = make_tts_binary_frame(sentence_id, segment_id, False, silence)
                     self._send_bytes_ts(silence_frame)
@@ -536,10 +536,10 @@ class PipelineSession:
                 "segment_id": segment_id,
                 "segment_order": segment_id,
                 "is_last": is_last_segment,
-                "text": text,
+                "text": segment.source_text,
                 "had_audio": emitted_audio,
                 "tts_chunks": [
-                    {"lang": chunk.lang_code, "voice": chunk.voice, "text": chunk.text}
+                    {"lang": chunk.lang_code, "voice": chunk.voice}
                     for chunk in chunks
                 ],
             })
@@ -578,7 +578,7 @@ class PipelineSession:
             active_tool_names: set[str] = set()
             tools_engine = models.get(TOOLS_ENGINE_KEY)
             if isinstance(tools_engine, ToolsEngine):
-                initial_tools = await asyncio.to_thread(tools_engine.llm_tools, transcript, active_tool_names)
+                initial_tools = tools_engine.llm_tools()
                 active_tool_names.update(
                     tool["function"]["name"]
                     for tool in initial_tools
@@ -594,7 +594,7 @@ class PipelineSession:
 
             for round_idx in range(MAX_TOOL_ROUNDS + 1):
                 tools = (
-                    tools_engine.llm_tools(transcript, active_tool_names)
+                    tools_engine.llm_tools(include_names=active_tool_names)
                     if isinstance(tools_engine, ToolsEngine)
                     else None
                 )
@@ -632,7 +632,7 @@ class PipelineSession:
 
                         for result in splitter.append(delta, final=False):
                             segment_id, tts_started = await self._dispatch_tts_segment(
-                                turn_seq, client_turn_id, sentence_id, segment_id, False, result.text, tts_started, tts_futures, result.pause
+                                turn_seq, client_turn_id, sentence_id, segment_id, False, result, tts_started, tts_futures
                             )
 
                     for tool_delta in get_field(delta_obj, "tool_calls", []) or []:
@@ -740,7 +740,7 @@ class PipelineSession:
             for flush_index, result in enumerate(flushed_segments):
                 is_last = flush_index == len(flushed_segments) - 1
                 segment_id, tts_started = await self._dispatch_tts_segment(
-                    turn_seq, client_turn_id, sentence_id, segment_id, is_last, result.text, tts_started, tts_futures, result.pause
+                    turn_seq, client_turn_id, sentence_id, segment_id, is_last, result, tts_started, tts_futures
                 )
 
             if not emitted_any_token:
@@ -751,7 +751,7 @@ class PipelineSession:
                 "turn_id": turn_seq,
                 "client_turn_id": client_turn_id,
                 "sentence_id": sentence_id,
-                "response_text": "".join(emitted_text).strip(),
+                "response_text": "".join(emitted_text),
                 "total_segments": segment_id,
             })
 
@@ -785,10 +785,9 @@ class PipelineSession:
         sentence_id: int,
         segment_id: int,
         is_last: bool,
-        seg_text: str,
+        segment: SplitterResult,
         tts_started: bool,
         tts_futures: list,
-        pause: Any = None,
     ) -> tuple[int, bool]:
         seg_id = segment_id
         if not tts_started:
@@ -800,7 +799,7 @@ class PipelineSession:
                 "sentence_id": sentence_id,
                 "first_segment_id": seg_id,
             })
-        log.info("Dispatching TTS sentence=%d segment=%d chars=%d final=%s", sentence_id, seg_id, len(seg_text), is_last)
+        log.info("Dispatching TTS sentence=%d segment=%d chars=%d final=%s", sentence_id, seg_id, len(segment.text), is_last)
         fut = self.loop.run_in_executor(
             TTS_EXECUTOR,
             self._synthesise_and_send,
@@ -809,8 +808,7 @@ class PipelineSession:
             sentence_id,
             seg_id,
             is_last,
-            seg_text,
-            pause,
+            segment,
         )
         tts_futures.append(fut)
         return segment_id + 1, tts_started
@@ -1073,9 +1071,9 @@ async def lifespan(_: FastAPI):
         load_tools_engine(models)
         _startup_step("Tools engine ready ✓")
 
-        _startup_step("Loading RTE model...")
-        load_rte_model(models)
-        _startup_step("RTE model ready ✓")
+        if RTE:
+            _startup_step("Loading RTE model...")
+            load_rte_model(models)
 
         # ── ngrok tunnel ─────────────────────────────────────────────
         if os.getenv("ENABLE_NGROK", "1") != "0":
@@ -1084,7 +1082,11 @@ async def lifespan(_: FastAPI):
                 from pyngrok.conf import PyngrokConfig
 
                 ngrok_key = os.getenv("NGROK_AUTHTOKEN") or get_secret("NGROK_TOKEN")
-                tunnel = ngrok.connect(PORT, pyngrok_config=PyngrokConfig(auth_token=ngrok_key or None))
+                tunnel = ngrok.connect(
+                    PORT,
+                    url="https://countable-harmless-craftily.ngrok-free.dev",
+                    pyngrok_config=PyngrokConfig(auth_token=ngrok_key or None),
+                )
                 log.info("Public health check at %s/ping", tunnel.public_url)
                 log.info("Public WebSocket at %s/ws", tunnel.public_url.replace("http", "ws", 1))
             except Exception:

@@ -3,13 +3,14 @@ import re
 import struct
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import emoji
-import numpy as np
-import torch
-from kokoro import KPipeline
 from num2words import num2words
+
+
+if TYPE_CHECKING:
+    from kokoro import KPipeline
 
 
 log = logging.getLogger("pipeline")
@@ -68,29 +69,15 @@ DEVANAGARI_PATTERN = re.compile(r"[\u0900-\u097F]")
 LATIN_PATTERN      = re.compile(r"[A-Za-z]")
 TTS_TOKEN_PATTERN  = re.compile(r"[\u0900-\u097FA-Za-z0-9]+|[^\u0900-\u097FA-Za-z0-9]+")
 
-_TTS_SAY_AS_WORD: frozenset[str] = frozenset({
-    "NATO", "SCUBA", "RADAR", "LASER", "OPEC", "AIDS",
-    "UNICEF", "UNESCO", "ASAP", "AWOL", "CAPTCHA", "OK",
-})
-
-_TTS_DIGIT_NAMES: dict[str, str] = {
-    "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
-    "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
-}
-
 _TTS_URL_RE = re.compile(
     r"https?://(?:www\.)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)+)(?:/[^\s]*)?"
 )
-_TTS_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-_TTS_MIXED_ALNUM_RE = re.compile(
-    r"\b([A-Za-z]+[0-9][A-Za-z0-9]*|[A-Za-z0-9]*[0-9][A-Za-z]+)\b"
-)
-_TTS_MIXED_CASE_RE = re.compile(
-    r"\b([A-Z][a-z]+(?:[A-Z][a-z]*)+[0-9]*|[a-z]+(?:[A-Z][a-zA-Z0-9]*)+)\b"
-)
-_TTS_ALLCAPS_RE = re.compile(r"\b([A-Z]{2,})\b")
-_TTS_NUMBER_RE  = re.compile(
-    r"(?<![a-zA-Z,])(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?![a-zA-Z%,])"
+# Apply year phrasing to bare years and explicit calendar contexts. Leave
+# quantities, prices, decimals, and model identifiers to the speech engine.
+_YEAR_RE = re.compile(
+    r"(?:^|\b(?:in|since|until|by|year|from|of|during|it is|it[’']s|it was)\s+)"
+    r"(?P<year>(?:19|20)[1-9]\d)\b(?![.,]\d)",
+    re.I,
 )
 
 # ---------------------------------------------------------------------------
@@ -116,6 +103,7 @@ class TextSegment:
 class SplitterResult:
     """One emitted segment from StreamingTextSplitter."""
     text: str                          # fully expanded, ready for Kokoro
+    source_text: str                   # original LLM slice for client events
     is_sentence_end: bool              # True when split was at a punctuation boundary
     pause: PauseKind = PauseKind.NONE  # silence to inject after playback
 
@@ -124,7 +112,10 @@ class SplitterResult:
 # Model loading
 # ---------------------------------------------------------------------------
 
-def load_tts_models(models: dict[str, Any]) -> dict[str, KPipeline]:
+def load_tts_models(models: dict[str, Any]) -> dict[str, "KPipeline"]:
+    import torch
+    from kokoro import KPipeline
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     pipelines = {
         ENGLISH_TTS_LANG: KPipeline(lang_code=ENGLISH_TTS_LANG, device=device),
@@ -171,7 +162,7 @@ def _dominant_tts_lang(text: str) -> str:
 def split_tts_language_chunks(text: str) -> list[TTSChunk]:
     """
     Split fully-normalised *text* into language-homogeneous TTSChunk objects.
-    Expects text already passed through expand_for_tts().
+    Expects text already passed through normalize_tts_text().
     """
     if not text:
         return []
@@ -239,124 +230,23 @@ def normalize_tts_case(text: str) -> str:
 # Expansion helpers
 # ---------------------------------------------------------------------------
 
-def _tts_digits_spoken(num_str: str) -> str:
-    n = int(num_str)
-    if n < 100:
-        return num2words(n).replace("-", " ")
-    return " ".join(_TTS_DIGIT_NAMES[d] for d in num_str)
-
-
-def _tts_expand_camel_token(token: str) -> str:
-    parts = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+", token)
-    result: list[str] = []
-    for part in parts:
-        if part.isdigit():
-            result.append(_tts_digits_spoken(part))
-        elif part.isupper() and len(part) > 1:
-            result.append(" ".join(part))
-        else:
-            result.append(part)
-    return " ".join(result)
-
-
-def _tts_expand_allcaps(word: str) -> str:
-    if word in _TTS_SAY_AS_WORD:
-        return word.capitalize()
-    return " ".join(word)
-
-
-def _tts_expand_percent(m: re.Match) -> str:
-    val    = float(m.group(1))
-    spoken = num2words(int(val)) if val == int(val) else num2words(val)
-    return spoken.replace("-", " ") + " percent"
-
-
-def _tts_expand_number(m: re.Match) -> str:
-    raw = m.group(1).replace(",", "")
-    try:
-        if "." in raw:
-            int_part, dec_part = raw.split(".", 1)
-            int_spoken = num2words(int(int_part)).replace("-", " ")
-            if len(dec_part) == 1:
-                return f"{int_spoken} point {_TTS_DIGIT_NAMES[dec_part]}"
-            dec_num = int(dec_part)
-            if len(dec_part) <= 2:
-                dec_spoken = "zero" if dec_num == 0 else num2words(dec_num).replace("-", " ")
-                return f"{int_spoken} {dec_spoken}"
-            return num2words(float(raw)).replace("-", " ")
-        return num2words(int(raw)).replace("-", " ")
-    except Exception:
-        return m.group(0)
-
-
-def _tts_normalize_url(m: re.Match) -> str:
-    return " dot ".join(m.group(1).split("."))
-
-
-# ---------------------------------------------------------------------------
-# Core expansion pipeline — called only on COMPLETE text, never on fragments
-# ---------------------------------------------------------------------------
-
-def expand_for_tts(text: str) -> str:
-    """
-    Convert raw LLM output into a clean spoken-word string ready for Kokoro.
-    Must only be called on complete words/sentences — never on a mid-word
-    streaming fragment (see normalize_tts_fragment for why).
-    """
-    c = str(text or "").replace("\u00A0", " ")
-
-    # 0 — strip markdown / code decoration
-    c = SANITIZE_PATTERN.sub(" ", _MOOD_TAG.sub(" ", c))
-
-    # 1 — remove emojis
-    c = emoji.replace_emoji(c, replace="")
-
-    # 2 — URLs → spoken domain
-    c = _TTS_URL_RE.sub(_tts_normalize_url, c)
-
-    # 3 — percentages (before generic number step)
-    c = _TTS_PERCENT_RE.sub(_tts_expand_percent, c)
-
-    # 4 — mixed alpha+digit tokens (ESP32, GPT4, USB3 …)
-    c = _TTS_MIXED_ALNUM_RE.sub(lambda m: _tts_expand_camel_token(m.group(1)), c)
-
-    # 5 — CamelCase tokens (ChatGPT, WiFi, OpenAI, iPhone …)
-    c = _TTS_MIXED_CASE_RE.sub(lambda m: _tts_expand_camel_token(m.group(1)), c)
-
-    # 6 — pure all-caps acronyms (USA, CPU, AI, UK …)
-    #     Safe: steps 4–5 already lowercased everything they touched.
-    c = _TTS_ALLCAPS_RE.sub(lambda m: _tts_expand_allcaps(m.group(1)), c)
-
-    # 7 — standalone numbers
-    c = _TTS_NUMBER_RE.sub(_tts_expand_number, c)
-
-    # 8 — collapse whitespace
-    c = re.sub(r"\s+", " ", c)
-    return re.sub(r" +([.,!?;:।॥…])", r"\1", c).strip()
-
-
-# ---------------------------------------------------------------------------
-# Public normalisation API
-# ---------------------------------------------------------------------------
-
 def normalize_tts_text(text: str) -> str:
-    """Full expansion + whitespace collapse. Use on a complete sentence/segment."""
-    return re.sub(r"\s+", " ", expand_for_tts(text)).strip()
+    """Prepare one complete segment for speech while preserving ordinary spelling."""
+    clean = SANITIZE_PATTERN.sub(" ", _MOOD_TAG.sub(" ", text))
+    clean = emoji.replace_emoji(clean, replace="")
+    clean = _TTS_URL_RE.sub(lambda match: match[1].replace(".", " dot "), clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
 
+    def speak_year(match: re.Match) -> str:
+        year = match["year"]
+        if match.start("year") == 0 and re.match(r"\s+\w", clean[match.end():]):
+            return match[0]
+        spoken = f"{num2words(int(year[:2]))} {num2words(int(year[2:]))}"
+        return match[0][:-4] + spoken.replace("-", " ")
 
-def normalize_tts_fragment(text: str) -> str:
-    """
-    Minimal cleanup for a mid-stream LLM token accumulated in the splitter buffer.
-
-    Does NOT call expand_for_tts() — expansion only happens once per complete
-    emitted segment.  Calling the expander on fragments would mangle words that
-    arrive across multiple tokens (e.g. "Chat" + "GPT" → "Chat G P T" instead
-    of the correct camel-expansion of the full "ChatGPT").
-    """
-    c = str(text or "").replace("\u00A0", " ")
-    c = re.sub(r"[*`]", "", c)
-    c = re.sub(r"\s+", " ", c)
-    return c
+    if not DEVANAGARI_PATTERN.search(clean):
+        clean = _YEAR_RE.sub(speak_year, clean)
+    return re.sub(r" +([.,!?;:।॥…])", r"\1", clean)
 
 
 # ---------------------------------------------------------------------------
@@ -376,32 +266,33 @@ class StreamingTextSplitter:
         self.pending_bracket = ""
 
     def append(self, text: str, final: bool = False) -> list[SplitterResult]:
-        fragment = self.pending_bracket + normalize_tts_fragment(text)
+        fragment = self.pending_bracket + text
         self.pending_bracket = ""
         opening = fragment.rfind("[")
         if not final and opening > fragment.rfind("]") and len(fragment) - opening <= 128:
             self.pending_bracket = fragment[opening:]
             fragment = fragment[:opening]
-        self.buffer += _MOOD_TAG.sub(" ", fragment)
+        self.buffer += fragment
 
         emitted = []
         while self.buffer:
-            words = list(re.finditer(r"\S+", self.buffer))
-            limit = words[self.max_words].start() if len(words) > self.max_words else None
+            masked = _MOOD_TAG.sub(lambda m: " " * len(m[0]), self.buffer)
+            words = list(re.finditer(r"\S+", masked))
+            limit = words[self.max_words - 1].end() if len(words) > self.max_words else None
             end = None
             pause = PauseKind.NONE
             sentence_end = False
-            for match in _SENTENCE_END.finditer(self.buffer):
+            for match in _SENTENCE_END.finditer(masked):
                 if limit is not None and match.end() > limit:
                     break
-                head = self.buffer[:match.end()]
-                if not final and not self.buffer[match.end():].strip():
+                head = masked[:match.end()]
+                if not final and not masked[match.end():].strip():
                     break
                 if len(head.split()) < self.min_words or _ABBREVIATION.search(head):
                     continue
-                end = match.end()
+                end = match.end() if masked[match.end():].strip() else len(masked)
                 sentence_end = True
-                if self.buffer[end:].strip():
+                if masked[end:].strip():
                     pause = PauseKind.LONG if any(c in match[0] for c in "?!") else PauseKind.MEDIUM
                 break
 
@@ -409,18 +300,19 @@ class StreamingTextSplitter:
                 if limit is not None:
                     # Prefer a nearby clause ending over cutting a phrase at the cap.
                     start = words[self.max_words // 2].start()
-                    clauses = list(_CLAUSE_END.finditer(self.buffer, start, limit + 1))
+                    clauses = list(_CLAUSE_END.finditer(masked, start, limit + 1))
                     end = clauses[-1].end() if clauses else limit
                 elif final:
-                    end = len(self.buffer)
+                    end = len(masked)
                     sentence_end = True
                 else:
                     break
 
-            spoken = normalize_tts_text(self.buffer[:end])
-            self.buffer = self.buffer[end:].lstrip()
+            source = self.buffer[:end]
+            spoken = normalize_tts_text(source)
+            self.buffer = self.buffer[end:]
             if spoken:
-                emitted.append(SplitterResult(spoken, sentence_end, pause))
+                emitted.append(SplitterResult(spoken, source, sentence_end, pause))
         return emitted
 
 
@@ -441,6 +333,9 @@ def pause_pcm(pause_kind: PauseKind) -> bytes:
 
 
 def float_to_pcm(audio: Any) -> bytes:
+    import numpy as np
+    import torch
+
     if isinstance(audio, torch.Tensor):
         a = audio.detach().cpu().numpy()
     else:
@@ -462,7 +357,7 @@ def make_tts_binary_frame(sentence_id: int, segment_id: int, is_last: bool, pcm:
 def synthesize_tts_pcm(models: dict[str, Any], text: str):
     """
     Yield (TTSChunk, generator) pairs for each language-homogeneous run in
-    *text*.  *text* must already be normalised (passed through expand_for_tts).
+    *text*.  *text* must already be normalised (passed through normalize_tts_text).
     """
     pipelines = models.get(TTS_PIPELINES_KEY, {})
     fallback  = models.get(TTS_PIPELINE_KEY)

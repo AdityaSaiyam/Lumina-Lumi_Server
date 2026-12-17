@@ -13,7 +13,7 @@ Start with a Python 3.11 GPU image. For NVIDIA acceleration, the pod needs a vis
    python Server.py
    ```
 
-After model warmup, the server opens an ngrok tunnel to its listening port. Copy the public WebSocket URL from the startup log into the client. The log also prints the public `/ping` URL for a health check.
+After model warmup, the server opens an ngrok tunnel to its listening port. The client WebSocket URL is `wss://countable-harmless-craftily.ngrok-free.dev/ws`. The log also prints the public `/ping` URL for a health check.
 
 ## Configuration
 

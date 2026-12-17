@@ -98,15 +98,11 @@ class ToolRouter:
         _log_tool_call(tool_name, route, args)
         
         if route == "client":
-            result = await self._route_client_tool(
-                tool_name=tool_name,
-                args=args,
-                metadata=metadata,
-                turn_id=turn_id,
-                client_turn_id=client_turn_id,
-                sentence_id=sentence_id,
-                tool_call_id=tool_call_id,
-            )
+            result = {
+                "ok": False,
+                "tool": tool_name,
+                "error": "The client team is still building client-side tools. This action is currently unavailable.",
+            }
         elif route != "server":
             result = {"ok": False, "tool": tool_name, "error": f"Unsupported tool route: {route}"}
         else:
