@@ -8,3 +8,4 @@ numpy
 emoji
 num2words
 tavily-python
+pyngrok

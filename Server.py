@@ -1078,17 +1078,17 @@ async def lifespan(_: FastAPI):
         _startup_step("RTE model ready ✓")
 
         # ── ngrok tunnel ─────────────────────────────────────────────
-        ngrok_key = get_secret("NGROK_TOKEN")
-        if ngrok_key or os.getenv("ENABLE_NGROK") == "1":
+        if os.getenv("ENABLE_NGROK", "1") != "0":
             try:
                 from pyngrok import ngrok
-
                 from pyngrok.conf import PyngrokConfig
 
+                ngrok_key = os.getenv("NGROK_AUTHTOKEN") or get_secret("NGROK_TOKEN")
                 tunnel = ngrok.connect(PORT, pyngrok_config=PyngrokConfig(auth_token=ngrok_key or None))
+                log.info("Public health check at %s/ping", tunnel.public_url)
                 log.info("Public WebSocket at %s/ws", tunnel.public_url.replace("http", "ws", 1))
             except Exception:
-                log.warning("Could not start optional ngrok tunnel. Direct access is available.")
+                log.warning("Could not start ngrok. Check the agent credentials and pod network access. Direct access is available.")
 
         log.info("Server ready on %s:%d in %.1fs", HOST, PORT, _time.perf_counter() - _t0)
         yield
