@@ -186,10 +186,8 @@ class ToolsEngine:
 
     @staticmethod
     def _default_cache_dir() -> Path:
-        kaggle_dir = Path("/kaggle/working")
-        if kaggle_dir.exists() and os.access(kaggle_dir, os.W_OK):
-            return kaggle_dir / "lumi_tools_index"
-        return Path(".cache") / "lumi_tools_index"
+        cache_home = os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache"
+        return Path(cache_home) / "lumi_tools_index"
 
     def load(self) -> "ToolsEngine":
         raw = self.tools_path.read_text(encoding="utf-8") if self.tools_path.exists() else "[]"

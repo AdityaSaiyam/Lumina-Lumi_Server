@@ -1,8 +1,7 @@
-# SERVER FOR STELLA RUNNING ON T4 GPUs KAGGLE ENV
-
 import asyncio
 import json
 import logging
+import os
 import re
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
@@ -13,8 +12,7 @@ from fastapi.responses import JSONResponse
 import uvicorn
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from kaggle_secrets import UserSecretsClient
-from pyngrok import ngrok
+from runtime_config import get_secret
 
 from BRAIN.brain import (
     RTE,
@@ -48,8 +46,8 @@ from TTS.tts import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("pipeline")
 
-HOST = "0.0.0.0"
-PORT = 8000
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "8000"))
 PARTIAL_EVERY = 8_000
 MAX_TOOL_ROUNDS = 3
 
@@ -1057,7 +1055,7 @@ async def lifespan(_: FastAPI):
     _t0 = _time.perf_counter()
     try:
         # ── Model loading ────────────────────────────────────────────
-        _startup_step("Loading Whisper large-v3-turbo on CUDA...")
+        _startup_step("Loading Whisper large-v3-turbo...")
         load_stt_model(models)
         _startup_step("Whisper ready ✓")
 
@@ -1080,28 +1078,19 @@ async def lifespan(_: FastAPI):
         _startup_step("RTE model ready ✓")
 
         # ── ngrok tunnel ─────────────────────────────────────────────
-        try:
-            _startup_step("Connecting ngrok tunnel...")
-            secrets = UserSecretsClient()
-            ngrok_key = secrets.get_secret("NGROK_TOKEN")
-            tunnel = ngrok.connect(PORT)
-            ws_url = tunnel.public_url.replace("http", "ws") + "/ws"
-            elapsed = _time.perf_counter() - _t0
-            sep = "=" * 60
-            print(f"\n{sep}")
-            print(f"  ✅  Server ready in {elapsed:.1f}s")
-            print(f"  WebSocket : {ws_url}")
-            print(f"  REST ping : {tunnel.public_url}/ping")
-            print(f"{sep}\n")
-        except Exception as e:
-            log.warning("ngrok tunnel failed (server still reachable locally): %s", e)
-            elapsed = _time.perf_counter() - _t0
-            sep = "=" * 60
-            print(f"\n{sep}")
-            print(f"  ✅  Server ready in {elapsed:.1f}s  (no public tunnel)")
-            print(f"  Local WebSocket : ws://localhost:{PORT}/ws")
-            print(f"{sep}\n")
+        ngrok_key = get_secret("NGROK_TOKEN")
+        if ngrok_key or os.getenv("ENABLE_NGROK") == "1":
+            try:
+                from pyngrok import ngrok
 
+                from pyngrok.conf import PyngrokConfig
+
+                tunnel = ngrok.connect(PORT, pyngrok_config=PyngrokConfig(auth_token=ngrok_key or None))
+                log.info("Public WebSocket at %s/ws", tunnel.public_url.replace("http", "ws", 1))
+            except Exception:
+                log.warning("Could not start optional ngrok tunnel. Direct access is available.")
+
+        log.info("Server ready on %s:%d in %.1fs", HOST, PORT, _time.perf_counter() - _t0)
         yield
 
     except Exception as startup_err:
@@ -1114,8 +1103,6 @@ async def lifespan(_: FastAPI):
         if tunnel is not None:
             with contextlib.suppress(Exception):
                 ngrok.disconnect(tunnel.public_url)
-        with contextlib.suppress(Exception):
-            ngrok.kill()
         for name, executor in (
             ("stt", STT_EXECUTOR),
             ("tts", TTS_EXECUTOR),

@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+groq
+faster-whisper
+kokoro>=0.9.4,<1
+torch
+numpy
+emoji
+num2words
+tavily-python

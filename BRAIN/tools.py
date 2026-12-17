@@ -12,11 +12,12 @@ import urllib.request
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from runtime_config import get_secret
+
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
 _TOOLS: dict[str, ToolHandler] = {}
-_SECRET_CACHE: dict[str, str] = {}
 _LOCATION_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
 _TAVILY_CLIENT: Any = None
 _MAX_TOOL_TEXT_CHARS = 2000
@@ -48,22 +49,6 @@ def execute_tool(name: str, args: dict[str, Any] | None) -> dict[str, Any]:
         return {"ok": True, "tool": name, "result": result}
     except Exception as exc:
         return {"ok": False, "tool": name, "error": str(exc)}
-
-
-def _get_secret(name: str, default: str = "") -> str:
-    if name in _SECRET_CACHE:
-        return _SECRET_CACHE[name]
-
-    value = ""
-    try:
-        from kaggle_secrets import UserSecretsClient
-
-        value = UserSecretsClient().get_secret(name) or ""
-    except Exception:
-        value = os.getenv(name, default)
-
-    _SECRET_CACHE[name] = value
-    return value
 
 
 def _fetch_json(url: str, timeout: float = 3.0) -> dict[str, Any]:
@@ -222,7 +207,7 @@ def location(args: dict[str, Any]) -> dict[str, Any]:
 
 @tool("get_weather")
 def get_weather(args: dict[str, Any]) -> dict[str, Any]:
-    api_key = _get_secret("WEATHER_API_KEY")
+    api_key = get_secret("WEATHER_API_KEY")
     if not api_key:
         raise ToolExecutionError("Missing WEATHER_API_KEY Kaggle secret or environment variable")
 
@@ -265,7 +250,7 @@ def search(args: dict[str, Any]) -> dict[str, Any]:
     if not query:
         raise ToolExecutionError("Missing search query")
 
-    api_key = _get_secret("TAVILY_API_KEY")
+    api_key = get_secret("TAVILY_API_KEY")
     if not api_key:
         raise ToolExecutionError("Missing TAVILY_API_KEY Kaggle secret or environment variable")
 

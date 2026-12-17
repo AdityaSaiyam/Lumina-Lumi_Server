@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock, Timer
 from typing import Any
 from groq import Groq
-from kaggle_secrets import UserSecretsClient
+from runtime_config import get_secret
 
 
 log = logging.getLogger("pipeline")
@@ -94,12 +94,9 @@ MMAP = {
 
 
 def load_groq_client(models: dict[str, Any]) -> Groq:
-    try:
-        secrets = UserSecretsClient()
-        groq_key = secrets.get_secret("GROQ_API_KEY")
-    except Exception as e:
-        log.warning("Could not load GROQ_API_KEY from Kaggle secrets: %s", e)
-        groq_key = os.getenv("GROQ_API_KEY", "")
+    groq_key = get_secret("GROQ_API_KEY")
+    if not groq_key:
+        raise RuntimeError("Set GROQ_API_KEY in the environment or Kaggle secrets.")
     client = Groq(api_key=groq_key)
     models[GROQ_CLIENT_KEY] = client
     return client
@@ -113,8 +110,9 @@ def load_rte_model(models: dict[str, Any]) -> Any:
     try:
         import fasttext
 
-        if os.path.exists("/kaggle/working/rte.bin"):
-            model = fasttext.load_model("/kaggle/working/rte.bin")
+        path = os.getenv("RTE_MODEL_PATH", "rte.bin")
+        if os.path.isfile(path):
+            model = fasttext.load_model(path)
             models[RTE_MODEL_KEY] = model
             log.info("RTE model loaded ✓")
             return model

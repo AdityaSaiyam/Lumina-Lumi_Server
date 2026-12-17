@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import numpy as np
@@ -8,7 +9,11 @@ STT_MODEL_KEY = "stt"
 
 
 def load_stt_model(models: dict[str, Any]) -> WhisperModel:
-    model = WhisperModel("large-v3-turbo", device="cuda", compute_type="float16")
+    model = WhisperModel(
+        "large-v3-turbo",
+        device=os.getenv("STT_DEVICE", "auto"),
+        compute_type=os.getenv("STT_COMPUTE_TYPE", "default"),
+    )
     models[STT_MODEL_KEY] = model
     return model
 
